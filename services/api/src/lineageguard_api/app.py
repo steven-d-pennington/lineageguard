@@ -65,6 +65,7 @@ def create_app() -> FastAPI:
                 "DATAHUB_GMS_URL": settings.datahub_gms_url,
                 "TOOLS_IS_MUTATION_ENABLED": "true",
                 "SAVE_DOCUMENT_TOOL_ENABLED": "true",
+                "SAVE_DOCUMENT_PARENT_TITLE": settings.datahub_mcp_parent_title,
             }
             if settings.datahub_gms_token:
                 mcp_env["DATAHUB_GMS_TOKEN"] = settings.datahub_gms_token

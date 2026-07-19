@@ -38,3 +38,14 @@ def test_settings_preserves_absolute_fixture_path(
     settings = Settings()
 
     assert settings.fixture_path == fixture_path
+
+
+def test_mcp_configuration_translates_prefixed_parent_title(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LINEAGEGUARD_GATEWAY_MODE", "mcp")
+    monkeypatch.setenv("LINEAGEGUARD_DATAHUB_MCP_PARENT_TITLE", "Acceptance Reports")
+
+    app = create_app()
+
+    assert app.state.gateway.tools.config.env["SAVE_DOCUMENT_PARENT_TITLE"] == "Acceptance Reports"

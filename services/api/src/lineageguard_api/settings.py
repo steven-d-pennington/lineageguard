@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     datahub_gms_token: str | None = None
     datahub_mcp_command: str = "uvx"
     datahub_mcp_package: str = "mcp-server-datahub@0.6.0"
+    datahub_mcp_parent_title: str = "LineageGuard Assessments"
 
     model_config = SettingsConfigDict(
         env_prefix="LINEAGEGUARD_", env_file=SERVICE_ROOT / ".env", extra="ignore"
