@@ -228,6 +228,7 @@ git commit -m "feat: establish LineageGuard web identity"
 - Create: `apps/web/src/lib/api.ts`
 - Create: `apps/web/src/lib/examples.ts`
 - Create: `apps/web/src/components/migration-editor.tsx`
+- Create: `apps/web/src/components/assessment-workspace.tsx`
 - Create: `apps/web/src/components/migration-editor.test.tsx`
 - Modify: `apps/web/src/app/page.tsx`
 - Modify: `services/api/src/lineageguard_api/app.py`
@@ -243,15 +244,27 @@ git commit -m "feat: establish LineageGuard web identity"
 // apps/web/src/lib/contracts.ts
 import { z } from "zod";
 
-export const assetCandidateSchema = z.object({ urn: z.string(), name: z.string(), platform: z.string(), qualified_name: z.string(), exact_match: z.boolean() });
-export const assetSchema = z.object({ urn: z.string(), name: z.string(), entity_type: z.string(), hop: z.number(), owner_names: z.array(z.string()), critical: z.boolean(), matched_field: z.string().nullable() });
-export const scoreSchema = z.object({ risk_score: z.number(), risk_label: z.string(), confidence_score: z.number(), confidence_label: z.string(), risk_factors: z.array(z.object({ code: z.string(), label: z.string(), points: z.number(), evidence_urns: z.array(z.string()) })) });
-export const changeSchema = z.object({ kind: z.enum(["add_column", "rename_column", "drop_column", "change_type"]), table: z.object({ database: z.string().nullable(), schema: z.string().nullable(), name: z.string() }), column: z.string(), new_column: z.string().nullable(), old_type: z.string().nullable(), new_type: z.string().nullable(), nullable: z.boolean().nullable(), source_sql: z.string() });
-export const assessmentSchema = z.object({ id: z.string(), change: changeSchema, target_urn: z.string(), summary: z.string(), score: scoreSchema, claims: z.array(z.object({ text: z.string(), evidence_urns: z.array(z.string()).min(1) })), rollout_steps: z.array(z.string()), validation_steps: z.array(z.string()), rollback_conditions: z.array(z.string()), recommended_reviewers: z.array(z.string()), unknowns: z.array(z.string()), evidence: z.object({ target_urn: z.string(), target_name: z.string(), affected_assets: z.array(assetSchema), downstream_count: z.number(), dashboard_count: z.number(), ml_asset_count: z.number(), critical_count: z.number(), owner_coverage: z.number(), quality_coverage: z.number(), field_lineage_available: z.boolean(), prior_warning_count: z.number(), unknowns: z.array(z.string()) }) });
-export const analyzeResultSchema = z.object({ status: z.string(), candidates: z.array(assetCandidateSchema), assessment: assessmentSchema.nullable() });
+export const assetCandidateSchema = z.object({ urn: z.string(), name: z.string(), platform: z.string(), database: z.string(), qualified_name: z.string(), exact_match: z.boolean() }).strict();
+export const assetSchema = z.object({ urn: z.string(), name: z.string(), entity_type: z.string(), hop: z.number().int().nonnegative(), owner_names: z.array(z.string()), quality_checks: z.array(z.string()), critical: z.boolean(), matched_field: z.string().optional() }).strict();
+export const fieldTypeEvidenceSchema = z.object({ field_name: z.string(), data_type: z.string(), source_urn: z.string() }).strict();
+export const scoreSchema = z.object({ risk_score: z.number().int().min(0).max(100), risk_label: z.string(), confidence_score: z.number().int().min(0).max(100), confidence_label: z.string(), risk_factors: z.array(z.object({ code: z.string(), label: z.string(), points: z.number().int().nonnegative(), evidence_urns: z.array(z.string()) }).strict()), type_change_classification: z.enum(["numeric_narrowing", "numeric_widening", "numeric_unchanged", "unknown"]).optional() }).strict();
+export const changeSchema = z.object({ kind: z.enum(["add_column", "rename_column", "drop_column", "change_type"]), table: z.object({ database: z.string().optional(), schema: z.string().optional(), name: z.string() }).strict(), column: z.string(), new_column: z.string().optional(), old_type: z.string().optional(), new_type: z.string().optional(), nullable: z.boolean().optional(), source_sql: z.string() }).strict();
+export const evidenceSchema = z.object({ target_urn: z.string(), target_name: z.string(), target_field_type: fieldTypeEvidenceSchema.optional(), affected_assets: z.array(assetSchema), downstream_count: z.number().int().nonnegative(), dashboard_count: z.number().int().nonnegative(), ml_asset_count: z.number().int().nonnegative(), critical_count: z.number().int().nonnegative(), owner_coverage: z.number().min(0).max(1), quality_coverage: z.number().min(0).max(1), field_lineage_available: z.boolean(), prior_warning_count: z.number().int().nonnegative(), prior_assessment_urns: z.array(z.string()), unknowns: z.array(z.string()) }).strict();
+export const assessmentSchema = z.object({ id: z.string(), change: changeSchema, target_urn: z.string(), summary: z.string(), score: scoreSchema, claims: z.array(z.object({ text: z.string(), evidence_urns: z.array(z.string()).min(1) }).strict()), rollout_steps: z.array(z.string()), validation_steps: z.array(z.string()), rollback_conditions: z.array(z.string()), recommended_reviewers: z.array(z.string()), unknowns: z.array(z.string()), evidence: evidenceSchema }).strict();
+export const analyzeResultSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("complete"), candidates: z.array(assetCandidateSchema).length(0), assessment: assessmentSchema }).strict(),
+  z.object({ status: z.literal("needs_asset_confirmation"), candidates: z.array(assetCandidateSchema).min(2) }).strict(),
+  z.object({ status: z.literal("asset_not_found"), candidates: z.array(assetCandidateSchema).length(0), message: z.string().trim().min(1) }).strict(),
+]);
 export type Assessment = z.infer<typeof assessmentSchema>;
 export type AnalyzeResult = z.infer<typeof analyzeResultSchema>;
 ```
+
+The API route uses `response_model_exclude_none=True`, including for nested models.
+Therefore nullable domain properties are omitted, not serialized as `null`; keep the
+`.optional()` contracts above and reject a silent null-shape regression. Required
+default arrays such as `candidates`, `quality_checks`, and
+`prior_assessment_urns` remain present.
 
 - [ ] **Step 2: Write the failing editor interaction test**
 
@@ -288,19 +301,32 @@ import { analyzeResultSchema, type AnalyzeResult } from "./contracts";
 
 const baseUrl = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://127.0.0.1:8000";
 
-export async function analyzeChange(sql: string, selectedUrn?: string): Promise<AnalyzeResult> {
-  const response = await fetch(`${baseUrl}/api/assessments/analyze`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sql, selected_urn: selectedUrn ?? null }) });
-  const body = await response.json();
-  if (!response.ok) throw new Error(body.message ?? `Analysis failed with status ${response.status}`);
+export async function analyzeChange(sql: string, selectedUrn?: string, signal?: AbortSignal): Promise<AnalyzeResult> {
+  const response = await fetch(`${baseUrl.replace(/\/+$/, "")}/api/assessments/analyze`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sql, selected_urn: selectedUrn ?? null }), signal });
+  const text = await response.text();
+  let body: unknown;
+  try { body = text ? JSON.parse(text) : undefined; } catch { body = undefined; }
+  if (!response.ok) throw ApiError.fromResponse(response.status, body);
   return analyzeResultSchema.parse(body);
 }
 ```
 
-`MigrationEditor` uses a labeled `<textarea>`, three saved-example buttons, and a submit button disabled for blank SQL or an in-flight request. It never executes SQL and says so below the editor.
+`ApiError` retains HTTP status and a parsed application code/detail when available,
+but uses `Analysis failed with status <n>` for malformed, HTML, or empty error
+responses. Pass AbortError through unchanged. Add client tests for non-OK JSON,
+malformed error bodies, malformed successful JSON, and cancellation.
+
+`MigrationEditor` is a client component using a semantic form, associated labeled
+`<textarea>`, `aria-describedby` no-execution help, three `type="button"` examples,
+and a `type="submit"` action disabled for blank SQL or an in-flight request. It
+never executes SQL and says so below the editor. Keep `page.tsx` a Server Component;
+render a client `AssessmentWorkspace` that owns one AbortController, cancels a
+superseded/unmounted request, rejects stale completions, and exposes polite progress
+and actionable error states.
 
 - [ ] **Step 4: Add explicit CORS settings to the API**
 
-Add `allowed_origins: list[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]` to API settings and install `CORSMiddleware` with only those configured origins, `allow_methods=["GET","POST"]`, and `allow_headers=["content-type"]`. Add a FastAPI test that a configured origin receives `access-control-allow-origin` and an unconfigured origin does not.
+Add `allowed_origins: list[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]` to API settings and install `CORSMiddleware` with only those configured origins, `allow_credentials=False`, `allow_methods=["GET","POST"]`, and `allow_headers=["content-type"]`. Add FastAPI tests that configured and unconfigured POST origins receive, respectively, the exact allow-origin header or none; also test configured and unconfigured OPTIONS preflight. Document `LINEAGEGUARD_ALLOWED_ORIGINS` as a JSON array in `.env.example`.
 
 - [ ] **Step 5: Run both frontend and API tests and commit**
 
