@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from lineageguard_api.domain import (
+    AssessmentHistoryItem,
     AssetCandidate,
     AssetRef,
     ChangeKind,
@@ -125,6 +126,18 @@ class McpDataHubGateway:
                 field_lineage_available=field_lineage_available,
             ),
         )
+
+    async def assessment_history(self, asset_urn: str) -> list[AssessmentHistoryItem]:
+        """Return live document records only; an MCP failure is never simulated."""
+        if not self.tools.has_tool("search_documents"):
+            return []
+        details = _entities_by_urn(await self._call("get_entities", {"urns": [asset_urn]}))
+        target = _require_entity(details, asset_urn)
+        payload = await self._call(
+            "search_documents",
+            {"query": f"LineageGuard {_database_qualified_identity(target)}"},
+        )
+        return _assessment_history_items(payload, asset_urn, target)
 
     async def _call(self, name: str, arguments: dict[str, object]) -> Mapping[str, object]:
         try:
@@ -395,6 +408,85 @@ def _related_document_urns(
             raise IntegrationUnavailableError("Related prior assessment evidence is missing a document URN.")
         related_urns.add(urn)
     return sorted(related_urns)
+
+
+def _assessment_history_items(
+    payload: Mapping[str, object], target_urn: str, target: Mapping[str, object]
+) -> list[AssessmentHistoryItem]:
+    """Decode the Core 1.6 / MCP 0.6 document-search shape deterministically."""
+    if "searchResults" not in payload:
+        return []
+    related_document_urns = _target_related_document_urns(target)
+    records: dict[str, AssessmentHistoryItem] = {}
+    for document in _search_result_entities(payload["searchResults"], "search_documents"):
+        urn = _text(document, "urn", "documentUrn", "document_urn")
+        related_assets = _related_asset_urns(document)
+        if target_urn not in related_assets and (urn is None or urn not in related_document_urns):
+            continue
+        if urn is None:
+            raise IntegrationUnavailableError("Related assessment history is missing a document URN.")
+        info = document.get("info")
+        title = _text(document, "title", "name") or (
+            _text(info, "title") if isinstance(info, Mapping) else None
+        )
+        if title is None:
+            raise IntegrationUnavailableError("Related assessment history is missing a document title.")
+        last_modified = info.get("lastModified") if isinstance(info, Mapping) else None
+        modified_at = last_modified.get("time") if isinstance(last_modified, Mapping) else None
+        if modified_at is not None and not isinstance(modified_at, (str, int, float)):
+            raise IntegrationUnavailableError("Related assessment history has an invalid modified time.")
+        record = AssessmentHistoryItem(
+            urn=urn,
+            title=title,
+            modified_at=str(modified_at) if modified_at is not None else None,
+        )
+        previous = records.get(urn)
+        if previous is not None and previous != record:
+            raise IntegrationUnavailableError("Related assessment history has conflicting document records.")
+        records[urn] = record
+    return [records[urn] for urn in sorted(records)]
+
+
+def _target_related_document_urns(target: Mapping[str, object]) -> set[str]:
+    related = target.get("relatedDocuments")
+    documents = _optional_object_list(related, "documents") if isinstance(related, Mapping) else []
+    return {
+        urn
+        for document in documents
+        if (urn := _text(document, "urn", "documentUrn", "document_urn")) is not None
+    }
+
+
+def _related_asset_urns(document: Mapping[str, object]) -> set[str]:
+    urns = set(
+        _text_list(
+            document,
+            "assetUrns",
+            "asset_urns",
+            "relatedUrns",
+            "related_urns",
+            "relatedAssets",
+            "related_assets",
+        )
+    )
+    for key in ("relatedAssets", "related_assets"):
+        values = document.get(key)
+        if isinstance(values, list):
+            urns.update(
+                urn
+                for value in values
+                if isinstance(value, Mapping)
+                if (
+                    urn := _text(value, "urn", "entityUrn", "assetUrn")
+                    or (
+                        _text(value["entity"], "urn", "entityUrn", "assetUrn")
+                        if isinstance(value.get("entity"), Mapping)
+                        else None
+                    )
+                )
+                is not None
+            )
+    return urns
 
 
 def _unknowns(

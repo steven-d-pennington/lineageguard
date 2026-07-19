@@ -46,6 +46,76 @@ async def test_analyze_route_returns_complete_high_risk_assessment() -> None:
 
 
 @pytest.mark.asyncio
+async def test_fixture_routes_publish_only_the_stored_preview_with_explicit_simulation() -> None:
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_app()), base_url="http://test"
+    ) as client:
+        analyzed = await client.post(
+            "/api/assessments/analyze",
+            json={"sql": "ALTER TABLE commerce.orders RENAME COLUMN customer_id TO buyer_id;"},
+        )
+        assessment_id = analyzed.json()["assessment"]["id"]
+        preview = await client.post(
+            f"/api/assessments/{assessment_id}/publication-preview",
+            json={"summary": "Reviewed for the release."},
+        )
+        published = await client.post(
+            f"/api/assessments/{assessment_id}/publish",
+            json={"preview_digest": preview.json()["digest"], "confirmed": True},
+        )
+
+    assert published.status_code == 200
+    assert published.json()["status"] == "complete"
+    assert published.json()["simulation"] is True
+
+
+@pytest.mark.asyncio
+async def test_publish_requires_strict_confirmation_before_preview_lookup() -> None:
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_app()), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/api/assessments/missing/publish",
+            json={"preview_digest": "anything", "confirmed": False},
+        )
+
+    assert response.status_code == 422
+    assert response.json()["code"] == "explicit_confirmation_required"
+
+
+@pytest.mark.asyncio
+async def test_publish_rejects_stale_preview_unknown_fields_and_missing_assessment() -> None:
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_app()), base_url="http://test"
+    ) as client:
+        missing = await client.post("/api/assessments/missing/publication-preview", json={})
+        analyzed = await client.post(
+            "/api/assessments/analyze",
+            json={"sql": "ALTER TABLE commerce.orders RENAME COLUMN customer_id TO buyer_id;"},
+        )
+        assessment_id = analyzed.json()["assessment"]["id"]
+        malformed = await client.post(
+            f"/api/assessments/{assessment_id}/publication-preview",
+            json={"target_urn": "urn:li:dataset:tampered"},
+        )
+        first = await client.post(f"/api/assessments/{assessment_id}/publication-preview", json={})
+        await client.post(
+            f"/api/assessments/{assessment_id}/publication-preview",
+            json={"summary": "fresh revision"},
+        )
+        stale = await client.post(
+            f"/api/assessments/{assessment_id}/publish",
+            json={"preview_digest": first.json()["digest"], "confirmed": True},
+        )
+
+    assert missing.status_code == 404
+    assert missing.json()["code"] == "assessment_not_found"
+    assert malformed.status_code == 422
+    assert stale.status_code == 409
+    assert stale.json()["code"] == "stale_publication_preview"
+
+
+@pytest.mark.asyncio
 async def test_analyze_route_stages_non_null_additions_and_never_labels_them_low_risk() -> None:
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=create_app()), base_url="http://test"

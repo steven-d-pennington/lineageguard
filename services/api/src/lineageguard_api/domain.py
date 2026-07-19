@@ -1,6 +1,6 @@
 from enum import StrEnum
 from math import isclose
-from typing import Literal, Self
+from typing import Any, Literal, Self
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -172,6 +172,42 @@ class Assessment(BaseModel):
                         "or an affected asset"
                     )
         return self
+
+
+class MutationItem(BaseModel):
+    tool: str
+    arguments: dict[str, Any]
+    description: str
+
+
+class MutationPlan(BaseModel):
+    items: list[MutationItem]
+
+
+class PublicationPreview(BaseModel):
+    digest: str
+    plan: MutationPlan
+    reviewed_assessment: Assessment
+
+
+class MutationResult(BaseModel):
+    tool: str
+    success: bool
+    skipped: bool = False
+    response: dict[str, Any] | None = None
+    error: str | None = None
+
+
+class PublishResult(BaseModel):
+    status: Literal["complete", "partial", "failed"]
+    results: list[MutationResult]
+    simulation: bool = False
+
+
+class AssessmentHistoryItem(BaseModel):
+    urn: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    modified_at: str | None = None
 
 
 class AnalyzeResult(BaseModel):

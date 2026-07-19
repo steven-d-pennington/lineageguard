@@ -6,14 +6,19 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from lineageguard_api.errors import (
+    AssessmentNotFoundError,
     AssetNotFoundError,
+    ExplicitConfirmationRequiredError,
     IntegrationUnavailableError,
+    StalePublicationPreviewError,
     UnsupportedMigrationError,
 )
 from lineageguard_api.fixture_gateway import FixtureDataHubGateway
+from lineageguard_api.fixture_publication import FixturePublicationTools
 from lineageguard_api.mcp_client import McpProcessConfig, McpToolClient
 from lineageguard_api.mcp_gateway import McpDataHubGateway
 from lineageguard_api.orchestrator import AnalysisOrchestrator
+from lineageguard_api.assessment_repository import InMemoryAssessmentRepository
 from lineageguard_api.report_generator import DeterministicReportGenerator
 from lineageguard_api.routes.assessments import router as assessments_router
 from lineageguard_api.routes.health import router as health_router
@@ -51,7 +56,8 @@ def _mcp_lifespan(tools: Any):
 def create_app() -> FastAPI:
     settings = Settings()
     if settings.gateway_mode == "fixture":
-        gateway = FixtureDataHubGateway(settings.fixture_path)
+        publication_tools = FixturePublicationTools()
+        gateway = FixtureDataHubGateway(settings.fixture_path, publication_tools)
         lifespan = None
     elif settings.gateway_mode == "mcp":
         try:
@@ -71,6 +77,7 @@ def create_app() -> FastAPI:
                     )
                 )
             )
+            publication_tools = gateway.tools
             lifespan = _mcp_lifespan(gateway.tools)
         except Exception as exc:
             raise IntegrationUnavailableError(f"DataHub MCP construction failed: {exc}") from exc
@@ -82,8 +89,11 @@ def create_app() -> FastAPI:
 
     app = FastAPI(title="LineageGuard API", version="0.1.0", lifespan=lifespan)
     app.state.settings = settings
+    app.state.gateway = gateway
+    app.state.publication_tools = publication_tools
+    app.state.assessment_repository = InMemoryAssessmentRepository()
     app.state.orchestrator = AnalysisOrchestrator(
-        gateway, DeterministicReportGenerator()
+        gateway, DeterministicReportGenerator(), app.state.assessment_repository
     )
     app.include_router(health_router)
     app.include_router(assessments_router)
@@ -104,6 +114,33 @@ def create_app() -> FastAPI:
         return JSONResponse(
             status_code=422,
             content={"code": "asset_not_found", "message": str(exc)},
+        )
+
+    @app.exception_handler(AssessmentNotFoundError)
+    async def assessment_not_found_handler(
+        _request: Request, exc: AssessmentNotFoundError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=404,
+            content={"code": "assessment_not_found", "message": str(exc)},
+        )
+
+    @app.exception_handler(ExplicitConfirmationRequiredError)
+    async def explicit_confirmation_handler(
+        _request: Request, exc: ExplicitConfirmationRequiredError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=422,
+            content={"code": "explicit_confirmation_required", "message": str(exc)},
+        )
+
+    @app.exception_handler(StalePublicationPreviewError)
+    async def stale_publication_preview_handler(
+        _request: Request, exc: StalePublicationPreviewError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=409,
+            content={"code": "stale_publication_preview", "message": str(exc)},
         )
 
     @app.exception_handler(IntegrationUnavailableError)

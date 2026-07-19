@@ -1,6 +1,7 @@
 from uuid import uuid4
 
 from lineageguard_api.domain import AnalyzeResult, Assessment, ChangeKind, TableRef
+from lineageguard_api.assessment_repository import InMemoryAssessmentRepository
 from lineageguard_api.errors import AssetNotFoundError, IntegrationUnavailableError
 from lineageguard_api.gateway import DataHubGateway
 from lineageguard_api.migration_parser import parse_migration
@@ -9,9 +10,15 @@ from lineageguard_api.scoring import score
 
 
 class AnalysisOrchestrator:
-    def __init__(self, gateway: DataHubGateway, reports: ReportGenerator) -> None:
+    def __init__(
+        self,
+        gateway: DataHubGateway,
+        reports: ReportGenerator,
+        repository: InMemoryAssessmentRepository | None = None,
+    ) -> None:
         self.gateway = gateway
         self.reports = reports
+        self.repository = repository or InMemoryAssessmentRepository()
 
     async def analyze(self, sql: str, selected_urn: str | None) -> AnalyzeResult:
         [change] = parse_migration(sql)
@@ -55,6 +62,7 @@ class AnalysisOrchestrator:
             evidence=evidence,
             **narrative,
         )
+        self.repository.save(assessment)
         return AnalyzeResult(status="complete", assessment=assessment)
 
 

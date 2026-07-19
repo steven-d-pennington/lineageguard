@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 
 from lineageguard_api.domain import (
+    AssessmentHistoryItem,
     AssetCandidate,
     AssetRef,
     EvidenceBundle,
@@ -17,8 +18,9 @@ from lineageguard_api.gateway_canonicalizer import (
 
 
 class FixtureDataHubGateway:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, publication_tools: object | None = None) -> None:
         self.data = json.loads(path.read_text(encoding="utf-8"))
+        self.publication_tools = publication_tools
 
     async def search_assets(self, table: TableRef) -> list[AssetCandidate]:
         matches = [
@@ -94,6 +96,14 @@ class FixtureDataHubGateway:
                 field_lineage_available=field_lineage_available,
             ),
         )
+
+    async def assessment_history(self, asset_urn: str) -> list[AssessmentHistoryItem]:
+        if self.publication_tools is None:
+            return []
+        history = getattr(self.publication_tools, "assessment_history", None)
+        if history is None:
+            return []
+        return await history(asset_urn)
 
 
 def _related_prior_assessment_urns(assessments: list[object], target_urn: str) -> list[str]:

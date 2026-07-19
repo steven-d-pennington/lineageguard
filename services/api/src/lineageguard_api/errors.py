@@ -16,3 +16,15 @@ class AssetNotFoundError(LineageGuardError):
 
 class IntegrationUnavailableError(LineageGuardError):
     pass
+
+
+class AssessmentNotFoundError(LineageGuardError):
+    pass
+
+
+class ExplicitConfirmationRequiredError(LineageGuardError):
+    pass
+
+
+class StalePublicationPreviewError(LineageGuardError):
+    pass
