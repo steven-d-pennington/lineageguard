@@ -13,7 +13,7 @@
 - Support only PostgreSQL-style add-column, rename-column, drop-column, and change-column-type operations.
 - Never execute submitted SQL.
 - Asset counts, lineage, owners, risk, and confidence are deterministic; AI may explain but may not invent them.
-- Missing metadata lowers confidence and may add uncertainty risk; it never implies low risk.
+- Missing metadata lowers confidence and may add uncertainty risk within the capped ownership, quality, and lineage-uncertainty category; it never implies low risk.
 - Ambiguous asset matches require explicit user selection.
 - Unsupported SQL returns a precise unsupported-operation response.
 - DataHub failures must never be replaced with fabricated live evidence.
@@ -57,7 +57,7 @@ services/api/
 ### Task 1: Bootstrap the API and health contract
 
 **Files:**
-- Create: `.gitignore`
+- Modify: `.gitignore` (preserve existing entries and add Python-local exclusions)
 - Create: `services/api/pyproject.toml`
 - Create: `services/api/src/lineageguard_api/__init__.py`
 - Create: `services/api/src/lineageguard_api/app.py`
@@ -68,7 +68,9 @@ services/api/
 - Consumes: Nothing.
 - Produces: `lineageguard_api.app:create_app() -> FastAPI`; `GET /api/health -> {"status":"ok","service":"lineageguard-api"}`.
 
-- [ ] **Step 1: Add package configuration and the failing health test**
+- [ ] **Step 1: Preserve `.gitignore`, create the package marker, and add package configuration and the failing health test**
+
+If `.gitignore` already exists, extend it rather than replacing it. Add only the required Python-local exclusions (for example `.venv/`, `__pycache__/`, `.pytest_cache/`, `.ruff_cache/`, and `.env`) while preserving every existing entry. Create the empty `services/api/src/lineageguard_api/__init__.py` package marker before dependency synchronization so test collection can resolve the package and fail specifically for the not-yet-created `lineageguard_api.app` module.
 
 ```toml
 # services/api/pyproject.toml
@@ -222,6 +224,14 @@ def test_parse_supported_change(sql: str, kind: ChangeKind, column: str, new_col
 def test_rejects_data_mutation_sql() -> None:
     with pytest.raises(UnsupportedMigrationError, match="Only ALTER TABLE schema changes"):
         parse_migration("DELETE FROM commerce.orders;")
+
+
+def test_rejects_more_than_one_change_with_a_precise_message() -> None:
+    with pytest.raises(UnsupportedMigrationError, match=r"^Exactly one schema change is supported per assessment\.$"):
+        parse_migration(
+            "ALTER TABLE commerce.orders ADD COLUMN notes text; "
+            "ALTER TABLE commerce.orders DROP COLUMN customer_id;"
+        )
 ```
 
 - [ ] **Step 2: Run the parser tests and confirm they fail**
@@ -346,6 +356,8 @@ def parse_migration(sql: str) -> list[MigrationChange]:
                 raise UnsupportedMigrationError(f"Unsupported ALTER TABLE operation: {command.subtype.name}")
     if not changes:
         raise UnsupportedMigrationError("No supported schema changes were found.")
+    if len(changes) != 1:
+        raise UnsupportedMigrationError("Exactly one schema change is supported per assessment.")
     return changes
 ```
 
@@ -353,7 +365,7 @@ def parse_migration(sql: str) -> list[MigrationChange]:
 
 Run: `uv run pytest tests/test_migration_parser.py -v`
 
-Expected: all five tests pass. If pglast 7 exposes a rendered node through a different field, adjust only the private parser implementation and add a regression assertion; do not change `MigrationChange`.
+Expected: all six tests pass. If pglast 7 exposes a rendered node through a different field, adjust only the private parser implementation and add a regression assertion; do not change `MigrationChange`. Do not implement multi-change assessment: reject multiple SQL statements and multiple supported commands in one `ALTER TABLE` with the same precise error.
 
 - [ ] **Step 6: Run the full suite and commit**
 
@@ -408,6 +420,19 @@ def test_nullable_addition_remains_low_risk_despite_many_consumers() -> None:
     result = score(MigrationChange(kind=ChangeKind.ADD_COLUMN, table=TableRef(schema="commerce", name="orders"), column="delivery_notes", new_type="text", nullable=True, source_sql="ALTER TABLE ..."), evidence)
 
     assert result.risk_label == "low"
+
+
+def test_all_factor_points_stay_within_the_design_category_budget() -> None:
+    evidence = EvidenceBundle(target_urn="urn:orders", downstream_count=99, dashboard_count=99, ml_asset_count=99, critical_count=99, owner_coverage=0.0, quality_coverage=0.0, field_lineage_available=False, prior_warning_count=99)
+    result = score(MigrationChange(kind=ChangeKind.DROP_COLUMN, table=TableRef(schema="commerce", name="orders"), column="customer_id", source_sql="ALTER TABLE ..."), evidence)
+
+    points = {factor.code: factor.points for factor in result.risk_factors}
+    assert points["drop_column"] <= 40
+    assert points["downstream_impact"] <= 25
+    assert points["critical_assets"] <= 15
+    assert points.get("governance_gap", 0) + points.get("missing_lineage", 0) <= 10
+    assert points["history"] <= 10
+    assert sum(points.values()) <= 100
 
 ```
 
@@ -468,6 +493,10 @@ class ScoreCard(BaseModel):
 from lineageguard_api.domain import ChangeKind, EvidenceBundle, MigrationChange, ScoreCard, ScoreFactor
 
 SEVERITY = {ChangeKind.ADD_COLUMN: 5, ChangeKind.RENAME_COLUMN: 25, ChangeKind.DROP_COLUMN: 40, ChangeKind.CHANGE_TYPE: 30}
+MAX_DOWNSTREAM_IMPACT = 25
+MAX_CRITICALITY = 15
+MAX_GOVERNANCE_AND_UNCERTAINTY = 10
+MAX_HISTORY = 10
 
 
 def _label(value: int, bands: tuple[tuple[int, str], ...]) -> str:
@@ -478,19 +507,21 @@ def score(change: MigrationChange, evidence: EvidenceBundle) -> ScoreCard:
     factors = [ScoreFactor(code=change.kind.value, label=f"Change severity: {change.kind.value}", points=SEVERITY[change.kind])]
     raw_impact = min(15, evidence.downstream_count * 2) + min(6, evidence.dashboard_count * 3) + min(4, evidence.ml_asset_count * 4)
     impact_multiplier = 0.2 if change.kind is ChangeKind.ADD_COLUMN and change.nullable is True else 1.0
-    impact = round(raw_impact * impact_multiplier)
+    impact = min(MAX_DOWNSTREAM_IMPACT, round(raw_impact * impact_multiplier))
     if impact:
         factors.append(ScoreFactor(code="downstream_impact", label="Downstream business impact", points=impact, evidence_urns=[asset.urn for asset in evidence.affected_assets]))
     if evidence.critical_count:
-        factors.append(ScoreFactor(code="critical_assets", label="Business-critical assets affected", points=min(15, evidence.critical_count * 5)))
-    governance_gap = round((1 - evidence.owner_coverage) * 5 + (1 - evidence.quality_coverage) * 5)
+        factors.append(ScoreFactor(code="critical_assets", label="Business-critical assets affected", points=min(MAX_CRITICALITY, evidence.critical_count * 5)))
+    governance_gap = min(6, round((1 - evidence.owner_coverage) * 3 + (1 - evidence.quality_coverage) * 3))
     if governance_gap:
         factors.append(ScoreFactor(code="governance_gap", label="Ownership or quality coverage is incomplete", points=governance_gap))
     if not evidence.field_lineage_available:
-        factors.append(ScoreFactor(code="missing_lineage", label="Field-level lineage is unavailable", points=8))
+        lineage_uncertainty = min(4, MAX_GOVERNANCE_AND_UNCERTAINTY - governance_gap)
+        if lineage_uncertainty:
+            factors.append(ScoreFactor(code="missing_lineage", label="Field-level lineage is unavailable", points=lineage_uncertainty))
     if evidence.prior_warning_count:
-        factors.append(ScoreFactor(code="history", label="Prior related warnings exist", points=min(10, evidence.prior_warning_count * 5)))
-    risk = min(100, sum(factor.points for factor in factors))
+        factors.append(ScoreFactor(code="history", label="Prior related warnings exist", points=min(MAX_HISTORY, evidence.prior_warning_count * 5)))
+    risk = sum(factor.points for factor in factors)
     confidence = 30 + (25 if evidence.field_lineage_available else 0) + round(evidence.owner_coverage * 20) + round(evidence.quality_coverage * 15) + (10 if evidence.target_urn else 0)
     return ScoreCard(
         risk_score=risk,
@@ -505,7 +536,7 @@ def score(change: MigrationChange, evidence: EvidenceBundle) -> ScoreCard:
 
 Run: `uv run pytest tests/test_scoring.py -v && uv run pytest -q`
 
-Expected: scoring tests and the full suite pass.
+Expected: scoring tests and the full suite pass. The factor budgets must remain the approved allocation: change severity 0-40, downstream impact 0-25, business criticality 0-15, ownership/quality/lineage uncertainty combined 0-10, and history 0-10. The raw total must therefore be at most 100 before assigning the score; clipping is only defensive and must not hide an over-budget category.
 
 ```powershell
 git add services/api
@@ -731,7 +762,7 @@ class AnalyzeResult(BaseModel):
 # services/api/src/lineageguard_api/report_generator.py
 from typing import Protocol
 
-from lineageguard_api.domain import Assessment, EvidenceBundle, MigrationChange, ScoreCard
+from lineageguard_api.domain import Assessment, ChangeKind, EvidenceBundle, MigrationChange, ScoreCard
 
 
 class ReportGenerator(Protocol):
@@ -741,12 +772,16 @@ class ReportGenerator(Protocol):
 class DeterministicReportGenerator:
     async def generate(self, change: MigrationChange, evidence: EvidenceBundle, score: ScoreCard) -> dict[str, object]:
         owners = sorted({owner for asset in evidence.affected_assets for owner in asset.owner_names})
+        templates = {
+            ChangeKind.ADD_COLUMN: {"rollout_steps": ["Deploy the nullable column without changing existing writers.", "Update consumers that need the new value in a compatible release."], "validation_steps": ["Confirm the new column is nullable and existing writes continue."], "rollback_conditions": ["Rollback if the deployment changes existing write behavior."]},
+            ChangeKind.RENAME_COLUMN: {"rollout_steps": ["Add the replacement column while retaining the original column.", "Backfill and synchronize both columns.", "Update and validate downstream consumers.", "Remove the original column in a later migration."], "validation_steps": ["Compare row counts before and after the change.", "Validate null rates and customer joins.", "Verify affected dashboard totals."], "rollback_conditions": ["Rollback if downstream validation fails or totals diverge."]},
+            ChangeKind.DROP_COLUMN: {"rollout_steps": ["Deprecate the column and remove every confirmed consumer before dropping it.", "Drop the column only in a later approved release."], "validation_steps": ["Prove no consumer still references the column before removal."], "rollback_conditions": ["Restore the column or halt if a consumer reference is detected."]},
+            ChangeKind.CHANGE_TYPE: {"rollout_steps": ["Validate existing values against the target type before changing it.", "Deploy a compatible conversion and update dependent consumers."], "validation_steps": ["Check conversion errors, truncation, and downstream query results."], "rollback_conditions": ["Rollback if conversion loses values or consumer validation fails."]},
+        }[change.kind]
         return {
             "summary": f"{score.risk_label.title()} risk: {change.kind.value} affects {evidence.downstream_count} downstream assets.",
             "claims": [{"text": f"{asset.name} is {asset.hop} hop(s) downstream.", "evidence_urns": [asset.urn]} for asset in evidence.affected_assets],
-            "rollout_steps": ["Add the replacement column while retaining the original column.", "Backfill and synchronize both columns.", "Update and validate downstream consumers.", "Remove the original column in a later migration."],
-            "validation_steps": ["Compare row counts before and after the change.", "Validate null rates and customer joins.", "Verify affected dashboard totals."],
-            "rollback_conditions": ["Rollback if downstream validation fails or totals diverge."],
+            **templates,
             "recommended_reviewers": owners,
             "unknowns": evidence.unknowns,
         }
@@ -781,9 +816,9 @@ class AnalysisOrchestrator:
         return AnalyzeResult(status="complete", assessment=assessment)
 ```
 
-- [ ] **Step 5: Add report validation tests and run the complete core suite**
+- [ ] **Step 5: Add operation-specific report templates, report validation tests, and run the complete core suite**
 
-The report test must deliberately return a claim with an empty `evidence_urns` list and assert Pydantic validation rejects it after adding `min_length=1` to `EvidenceClaim.evidence_urns`.
+The report test must deliberately return a claim with an empty `evidence_urns` list and assert Pydantic validation rejects it after adding `min_length=1` to `EvidenceClaim.evidence_urns`. Add a parameterized test covering every `ChangeKind`; assert the chosen rollout template contains an operation-specific expected action and that only a rename uses the expand-and-contract wording. The deterministic generator must branch on `change.kind`, using distinct rollout, validation, and rollback templates for add-column, rename-column, drop-column, and change-type operations; it must never return a rename-only plan for another operation.
 
 Run: `uv run pytest tests/test_report_generator.py tests/test_orchestrator.py -v && uv run pytest -q`
 
@@ -831,6 +866,16 @@ def test_analyze_route_rejects_data_change_sql() -> None:
 
     assert response.status_code == 422
     assert response.json()["code"] == "unsupported_migration"
+
+
+def test_analyze_route_rejects_multiple_changes_precisely() -> None:
+    response = TestClient(create_app()).post(
+        "/api/assessments/analyze",
+        json={"sql": "ALTER TABLE commerce.orders ADD COLUMN notes text; ALTER TABLE commerce.orders DROP COLUMN customer_id;"},
+    )
+
+    assert response.status_code == 422
+    assert response.json() == {"code": "unsupported_migration", "message": "Exactly one schema change is supported per assessment."}
 ```
 
 - [ ] **Step 2: Run the route tests and verify failure**

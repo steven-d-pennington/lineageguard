@@ -15,7 +15,7 @@
 - The UI is a focused workflow, not a general chat interface.
 - Lead with risk, confidence, and impact; expose DataHub evidence for every important claim.
 - Use active, consistent actions: `Analyze change`, `Review publication`, and `Publish assessment`.
-- Preserve a human approval step before every DataHub mutation.
+- Preserve a human approval step before every DataHub mutation; publish only the exact server-issued preview digest after explicit confirmation.
 - Missing lineage must appear as reduced confidence and uncertainty, never as safety.
 - Provide visible keyboard focus, reduced-motion support, 360 px responsive behavior, and WCAG AA contrast.
 - Never put secrets in `NEXT_PUBLIC_*` variables.
@@ -464,7 +464,7 @@ git commit -m "feat: visualize DataHub blast radius"
 
 **Interfaces:**
 - Consumes: Phase 2 preview/publish/history API endpoints.
-- Produces: exact mutation preview, typed confirmation, per-mutation results, DataHub-backed history.
+- Produces: exact mutation preview, typed confirmation, per-mutation results, and live DataHub-backed or explicitly simulated fixture history.
 
 - [ ] **Step 1: Write the failing no-silent-write test**
 
@@ -486,17 +486,17 @@ it("does not publish until the user confirms the exact mutations", () => {
 });
 ```
 
-- [ ] **Step 2: Add validated publication and history clients**
+- [ ] **Step 2: Add validated preview-revision, publication, and history clients**
 
-Extend Zod contracts with mutation plans/results and history summaries. Add `getPublicationPreview(id)`, `publishAssessment(editedAssessment)`, and `getHistory(assetUrn?)`. All methods reject malformed API data.
+Extend Zod contracts with mutation plans/results, `PublicationPreview.digest`, an explicit `simulation` flag, and history summaries. Add `createPublicationPreview(id, narrativeEdits)`, `publishAssessment(id, previewDigest)`, and `getHistory(assetUrn?)`. The publish client sends `confirmed: true` but never submits editable narrative fields; all methods reject malformed API data.
 
 - [ ] **Step 3: Implement review and per-mutation outcomes**
 
-The review shows each tool name in mono type, a plain-language description, and a collapsed JSON argument view. The publish button remains disabled until the confirmation checkbox is selected. A partial result lists successful and failed tools separately and never displays `Published` unless every mutation succeeded.
+The review shows each tool name in mono type, a plain-language description, a collapsed JSON argument view, and the exact preview digest being approved. Narrative edits request a new server preview before the checkbox can enable publishing, invalidating any old digest. The publish button remains disabled until the confirmation checkbox is selected. A partial result lists successful and failed tools separately and never displays `Published` unless every mutation succeeded. Fixture results with `simulation: true` must say `Publication recorded in fixture mode` and visibly state that no DataHub write occurred; only a non-simulated complete result may say `Published to DataHub`.
 
 - [ ] **Step 4: Implement DataHub-backed history**
 
-The history page displays title, risk, target asset, modified date, and DataHub document link. Its empty state says `No published assessments yet. Analyze a change and publish it to build this history.` Its integration-error state names DataHub and offers `Try again`.
+The history page displays title, risk, target asset, modified date, and DataHub document link in live mode. Fixture-mode history is labeled `Fixture simulation — not DataHub history`; it may show only locally simulated publication records. Its empty state says `No published assessments yet. Analyze a change and publish it to build this history.` Its integration-error state names DataHub and offers `Try again`.
 
 - [ ] **Step 5: Run tests and commit**
 
@@ -608,7 +608,7 @@ test("analyzes, explains, previews, and publishes the hero migration", async ({ 
   await page.getByRole("button", { name: "Review publication" }).click();
   await page.getByRole("checkbox", { name: /I reviewed these DataHub changes/i }).check();
   await page.getByRole("button", { name: "Publish assessment" }).click();
-  await expect(page.getByText("Published to DataHub")).toBeVisible();
+  await expect(page.getByText("Publication recorded in fixture mode")).toBeVisible();
 });
 ```
 
@@ -616,7 +616,36 @@ test("analyzes, explains, previews, and publishes the hero migration", async ({ 
 
 Test ambiguous asset selection, unsupported SQL, missing lineage confidence, MCP unavailability without fixture data, and partial publication. Each test asserts the user is told what happened and the next valid action.
 
-- [ ] **Step 3: Add the safe local startup script**
+- [ ] **Step 3: Add self-contained Playwright startup and the safe local startup script**
+
+Create `apps/web/playwright.config.ts` before running browser tests. It must set `use.baseURL` to `http://127.0.0.1:3000` and define both automatic servers so `npx playwright test` works from `apps/web` without manually starting services:
+
+```ts
+import { defineConfig } from "@playwright/test";
+
+export default defineConfig({
+  testDir: "./tests",
+  use: { baseURL: "http://127.0.0.1:3000" },
+  webServer: [
+    {
+      command: "uv run uvicorn lineageguard_api.app:app --host 127.0.0.1 --port 8000",
+      cwd: "../../services/api",
+      url: "http://127.0.0.1:8000/api/health",
+      reuseExistingServer: !process.env.CI,
+      env: { LINEAGEGUARD_GATEWAY_MODE: "fixture", LINEAGEGUARD_FIXTURE_PATH: "tests/fixtures/northstar_context.json" },
+    },
+    {
+      command: "npm run dev -- --hostname 127.0.0.1 --port 3000",
+      cwd: ".",
+      url: "http://127.0.0.1:3000",
+      reuseExistingServer: !process.env.CI,
+      env: { NEXT_PUBLIC_API_BASE_URL: "http://127.0.0.1:8000" },
+    },
+  ],
+});
+```
+
+The fixture API path must use the Phase 2 `FixturePublicationTools` simulator. Browser tests must assert the explicit fixture-mode label and must never fabricate or assert live DataHub evidence.
 
 `start-lineageguard.ps1` validates ports, starts the API and web development servers in hidden background processes, waits for both health endpoints, and prints `http://127.0.0.1:3000`. It must not start or modify DataHub; the caller chooses fixture or MCP mode before running it.
 
@@ -652,7 +681,7 @@ npx playwright install chromium
 npx playwright test
 ```
 
-Expected: all unit, integration-fixture, build, and browser checks pass.
+Expected: all unit, integration-fixture, build, and browser checks pass. `npx playwright test` is self-contained through `playwright.config.ts`; no manually launched API or web server is a prerequisite.
 
 - [ ] **Step 6: Run the live DataHub story and capture evidence**
 

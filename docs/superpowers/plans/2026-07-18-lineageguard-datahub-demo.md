@@ -18,6 +18,7 @@
 - Preserve the Phase 1 `DataHubGateway` public method signatures.
 - Read and write failures must remain distinguishable; no fixture fallback is allowed when `gateway_mode=mcp`.
 - Publishing requires an explicit API request after review and returns per-mutation results.
+- Every Docker Compose command run from the repository root must include `-f demo/compose.yaml`, including `up`, `exec`, `ps`, and `down` invocations in scripts and verification instructions.
 - Use the DataHub MCP server's `save_document` for durable assessments and `add_structured_properties` for the three committed LineageGuard property definitions.
 - Run live integration tests separately from unit tests and mark them `integration`.
 
@@ -33,11 +34,13 @@ services/api/
     mcp_gateway.py                      Live DataHubGateway mapping
     publication.py                      Assessment document rendering and mutation plan
     assessment_repository.py            Draft storage and publish integrity checks
+    fixture_publication.py              Explicit non-live publication simulator for browser tests
     routes/assessments.py               Publish and history endpoints
   tests/
     fixtures/mcp/                       Recorded MCP tool payloads
     test_mcp_gateway.py                 Tool call and normalization tests
     test_publication.py                 Preview, publish, and partial-failure tests
+    test_fixture_publication.py         Fixture-mode simulation and truthful labeling tests
     integration/test_datahub_live.py    Live open-source DataHub contract
 demo/
   compose.yaml                          Northstar PostgreSQL service
@@ -343,7 +346,7 @@ services:
       retries: 20
 ```
 
-Run: `docker compose -f demo/compose.yaml up -d postgres` followed by the smoke SQL through `docker compose exec -T postgres psql`.
+Run: `docker compose -f demo/compose.yaml up -d postgres` followed by the smoke SQL through `docker compose -f demo/compose.yaml exec -T postgres psql`.
 
 Expected: failure because `commerce.orders` does not exist.
 
@@ -524,8 +527,9 @@ def emit() -> None:
     revenue_dashboard = Dashboard(name="executive_revenue", platform="looker", description="Executive Revenue Dashboard", charts=[revenue_chart.urn], input_datasets=[revenue.urn])
     insights_dashboard = Dashboard(name="customer_insights", platform="looker", description="Customer Insights Dashboard", input_datasets=[ltv.urn])
     model_group = MLModelGroup(id="northstar-customer-models", name="Northstar Customer Models", platform="mlflow", description="Customer analytics models")
-    model = MLModel(id="customer-segmentation", name="Customer Segmentation Model", platform="mlflow", model_group=model_group.urn, custom_properties={"input_dataset": str(ltv.urn), "business_owner": "Growth Analytics"})
-    for entity in [revenue_chart, revenue_dashboard, insights_dashboard, model_group, model]:
+    model = MLModel(id="customer-segmentation", name="Customer Segmentation Model", platform="mlflow", model_group=model_group.urn, input_datasets=[ltv.urn])
+    acceptance_target = Dataset(name="northstar.analytics.lineageguard_acceptance_target", platform="postgres", description="Isolated target for LineageGuard live MCP mutation acceptance only")
+    for entity in [revenue_chart, revenue_dashboard, insights_dashboard, model_group, model, acceptance_target]:
         client.entities.upsert(entity)
 
 
@@ -548,7 +552,7 @@ def emit_governance(emitter, urn: str, owners: list[str], critical: bool) -> Non
         emitter.emit(MetadataChangeProposalWrapper(entityUrn=urn, aspect=aspect))
 ```
 
-Apply owners to at least six of the seven affected assets and `BusinessCritical` to the Executive Revenue Dashboard. The MCP gateway maps that tag to `AssetRef.critical=True`; the final live test asserts both coverage and criticality.
+Apply owners to at least six of the seven affected assets and `BusinessCritical` to the Executive Revenue Dashboard. Seed the model's input dataset relationship as a real DataHub lineage/model-input edge (`customer_lifetime_value -> Customer Segmentation Model`), not as a custom-property hint, and add a pure seed test plus live MCP lineage assertion for that edge. Also seed a dedicated, non-hero `northstar.analytics.lineageguard_acceptance_target` dataset for live mutation acceptance; no demo business asset may be used for this test-only property write. The MCP gateway maps that tag to `AssetRef.critical=True`; the final live test asserts both coverage and criticality.
 
 - [ ] **Step 4: Run ingestion and enrichment**
 
@@ -584,9 +588,9 @@ git commit -m "feat: seed Northstar metadata graph"
 
 **Interfaces:**
 - Consumes: reviewed `Assessment` plus editable narrative fields.
-- Produces: `GET /api/assessments/{id}/publication-preview`; `POST /api/assessments/{id}/publish`; `GET /api/assessments/history?asset_urn=...`.
+- Produces: `POST /api/assessments/{id}/publication-preview`; `POST /api/assessments/{id}/publish`; `GET /api/assessments/history?asset_urn=...`. A preview response includes an immutable revision digest; publish accepts only that exact digest plus server-validated confirmation.
 
-- [ ] **Step 1: Write failing preview and partial-failure tests**
+- [ ] **Step 1: Write failing preview, confirmation, stale-preview, and partial-failure tests**
 
 ```python
 # services/api/tests/test_publication.py
@@ -610,11 +614,28 @@ async def test_partial_publish_reports_each_mutation(hero_assessment, failing_se
     assert result.status == "partial"
     assert result.results[0].success is True
     assert result.results[1].success is False
+
+
+def test_direct_publish_without_confirmation_is_rejected(client, hero_assessment) -> None:
+    preview = client.post(f"/api/assessments/{hero_assessment.id}/publication-preview", json={}).json()
+    response = client.post(f"/api/assessments/{hero_assessment.id}/publish", json={"preview_digest": preview["digest"], "confirmed": False})
+
+    assert response.status_code == 422
+    assert response.json()["code"] == "explicit_confirmation_required"
+
+
+def test_stale_preview_is_rejected_after_narrative_edits(client, hero_assessment) -> None:
+    original = client.post(f"/api/assessments/{hero_assessment.id}/publication-preview", json={}).json()
+    client.post(f"/api/assessments/{hero_assessment.id}/publication-preview", json={"summary": "Reviewed, revised narrative."})
+    response = client.post(f"/api/assessments/{hero_assessment.id}/publish", json={"preview_digest": original["digest"], "confirmed": True})
+
+    assert response.status_code == 409
+    assert response.json()["code"] == "stale_publication_preview"
 ```
 
-- [ ] **Step 2: Add publication contracts and Markdown rendering**
+- [ ] **Step 2: Add publication contracts, immutable preview revision, and Markdown rendering**
 
-Add `MutationItem(tool, arguments, description)`, `MutationPlan`, `MutationResult`, and `PublishResult` to `domain.py`. `build_mutation_plan()` must produce exactly two mutations in order: save the Markdown document, then add `lineageguard.latestRisk`, `lineageguard.assessmentDate`, and `lineageguard.assessmentId` properties to the target URN.
+Add `MutationItem(tool, arguments, description)`, `MutationPlan`, `PublicationPreview(digest, plan, reviewed_assessment)`, `MutationResult`, and `PublishResult` to `domain.py`. Preview accepts only editable narrative fields, applies them to a copy, renders the exact plan, canonicalizes the reviewed assessment plus plan, and returns a SHA-256 digest. `build_mutation_plan()` must produce exactly two mutations in order: save the Markdown document, then add `lineageguard.latestRisk`, `lineageguard.assessmentDate`, and `lineageguard.assessmentId` properties to the target URN.
 
 - [ ] **Step 3: Implement sequential execution without false success**
 
@@ -642,10 +663,12 @@ async def execute_mutation_plan(plan: MutationPlan, tools) -> PublishResult:
         except Exception as exc:
             results.append(MutationResult(tool=item.tool, success=False, error=str(exc)))
     succeeded = sum(item.success for item in results)
-    return PublishResult(status="complete" if succeeded == len(results) else "failed" if succeeded == 0 else "partial", results=results)
+    return PublishResult(status="complete" if succeeded == len(results) else "failed" if succeeded == 0 else "partial", results=results, simulation=bool(getattr(tools, "simulation", False)))
 ```
 
-- [ ] **Step 4: Add preview, publish, and history routes**
+`PublishResult.simulation` defaults to `False`. `FixturePublicationTools.simulation` is `True`; the MCP tool client exposes no simulation flag. The simulator's `save_document` and `add_structured_properties` methods store only local test state and return payloads explicitly labeled `simulation: true`.
+
+- [ ] **Step 4: Add preview, confirmed publish, fixture simulation, and history routes**
 
 Use an explicit repository so preview and publication reference the same reviewed draft:
 
@@ -670,17 +693,19 @@ class InMemoryAssessmentRepository:
             raise AssessmentNotFoundError(assessment_id) from exc
 ```
 
-The orchestrator saves each completed assessment. Preview loads it without mutation. Publish accepts edited narrative fields but rejects a changed ID, target URN, normalized change, deterministic score, or evidence bundle. History calls `search_documents` with the target URN and returns document URNs, titles, and modified dates.
+The orchestrator saves each completed assessment. `POST .../publication-preview` loads it without mutation, accepts only editable narrative fields, and records the resulting frozen `PublicationPreview` as the latest revision for that assessment. `POST .../publish` accepts `{preview_digest, confirmed}` only: reject `confirmed is not True` server-side with `422 explicit_confirmation_required`; reject a digest other than the latest stored preview with `409 stale_publication_preview`; execute the stored frozen plan, never a client-supplied narrative. Any narrative edit requires a new preview and digest. Continue rejecting changes to ID, target URN, normalized change, deterministic score, or evidence bundle.
 
-- [ ] **Step 5: Verify real write-back**
+For `gateway_mode=fixture`, wire a `FixturePublicationTools` simulator with an in-memory document/property store. It may return mutation results marked `simulation: true` and support fixture history, but it must never claim a DataHub write, synthesize live evidence, or be selected in MCP mode. Add a fixture-mode route test proving the complete preview/confirmed-publish path works without DataHub and returns the explicit simulation marker. History calls live `search_documents` only in MCP mode and returns document URNs, titles, and modified dates.
 
-Run the hero assessment, call preview, confirm no document exists yet, call publish, and then verify with `search_documents` that the new document exists. Fetch the target with `get_entities` and confirm `lineageguard.latestRisk`, `lineageguard.assessmentDate`, and `lineageguard.assessmentId` were written using the definitions loaded in Task 4.
+- [ ] **Step 5: Verify real write-back and the isolated acceptance target**
+
+Run the hero assessment, call preview, confirm no document exists yet, call confirmed publish, and then verify with `search_documents` that the new document exists. Fetch the target with `get_entities` and confirm `lineageguard.latestRisk`, `lineageguard.assessmentDate`, and `lineageguard.assessmentId` were written using the definitions loaded in Task 4. Also retain the separate controlled live acceptance write described in Task 6; it must not alter the hero target.
 
 - [ ] **Step 6: Run tests and commit**
 
 Run: `uv run pytest tests/test_publication.py tests/test_assessment_routes.py -v && uv run pytest -q`
 
-Expected: preview, full success, partial success, and history cases pass.
+Expected: preview, direct-API confirmation rejection, stale-preview rejection, fixture simulation, full success, partial success, and history cases pass.
 
 ```powershell
 git add services/api
@@ -716,7 +741,7 @@ pytestmark = pytest.mark.skipif(os.getenv("LINEAGEGUARD_LIVE_DATAHUB") != "1", r
 
 
 @pytest.mark.asyncio
-async def test_live_orders_graph_and_document_write(live_gateway: McpDataHubGateway) -> None:
+async def test_live_orders_graph_and_controlled_write(live_gateway: McpDataHubGateway, live_tools) -> None:
     candidates = await live_gateway.search_assets(TableRef(schema="commerce", name="orders"))
     evidence = await live_gateway.collect_evidence(candidates[0].urn, MigrationChange(kind=ChangeKind.RENAME_COLUMN, table=TableRef(schema="commerce", name="orders"), column="customer_id", new_column="buyer_id", source_sql="ALTER TABLE ..."))
 
@@ -724,6 +749,17 @@ async def test_live_orders_graph_and_document_write(live_gateway: McpDataHubGate
     assert evidence.dashboard_count == 2
     assert evidence.ml_asset_count == 1
     assert evidence.field_lineage_available is True
+
+    acceptance = await live_gateway.search_assets(TableRef(schema="analytics", name="lineageguard_acceptance_target"))
+    assert len(acceptance) == 1
+    artifact_id = __import__("uuid").uuid4().hex
+    document = await live_tools.call("save_document", {"title": f"LineageGuard MCP acceptance {artifact_id}", "content": f"Controlled live acceptance artifact {artifact_id}; safe to retain."})
+    properties = await live_tools.call("add_structured_properties", {"entity_urns": [acceptance[0].urn], "properties": {"lineageguard.latestRisk": "low", "lineageguard.assessmentDate": "2026-07-18", "lineageguard.assessmentId": f"acceptance-{artifact_id}"}})
+
+    assert document
+    assert properties
+    found = await live_tools.call("search_documents", {"query": f"LineageGuard MCP acceptance {artifact_id}"})
+    assert found.get("documents")
 ```
 
 - [ ] **Step 2: Implement read-only prerequisite checks**
@@ -732,9 +768,9 @@ async def test_live_orders_graph_and_document_write(live_gateway: McpDataHubGate
 
 - [ ] **Step 3: Implement idempotent start and load scripts**
 
-`start-datahub.ps1` runs `uvx --from "acryl-datahub>=1.6,<1.7" datahub docker quickstart`, polls `http://localhost:8080/health` for up to five minutes, and prints the UI URL. `load-northstar.ps1` starts the demo PostgreSQL service, runs dbt, ingests PostgreSQL/dbt metadata, runs `seed_context.py`, and stops immediately on a failed step.
+`start-datahub.ps1` runs `uvx --from "acryl-datahub>=1.6,<1.7" datahub docker quickstart`, polls `http://localhost:8080/health` for up to five minutes, and prints the UI URL. `load-northstar.ps1` starts the demo PostgreSQL service with `docker compose -f demo/compose.yaml up -d postgres`, runs dbt, ingests PostgreSQL/dbt metadata, runs `seed_context.py`, and stops immediately on a failed step. Any subsequent Compose inspection, execution, or teardown in these scripts also uses `docker compose -f demo/compose.yaml ...` from the repository root.
 
-- [ ] **Step 4: Implement MCP graph verification**
+- [ ] **Step 4: Implement MCP graph and controlled-write verification**
 
 `verify-northstar.ps1` sets `LINEAGEGUARD_LIVE_DATAHUB=1` only for the test process and runs:
 
@@ -757,7 +793,7 @@ Run:
 .\scripts\verify-northstar.ps1
 ```
 
-Expected: the DataHub UI is available, ingestion succeeds, the live test finds the hero graph, and a manual publish creates a searchable DataHub document and target risk properties.
+Expected: the DataHub UI is available, ingestion succeeds, the live test finds the hero graph and the model-input lineage edge, then performs a controlled real `save_document` plus structured-property write only against the isolated acceptance target. The uniquely titled document is safely retained (DataHub document deletion is not assumed); the test verifies it by search and must never modify the hero target. A separate manual publish creates the hero document and target risk properties.
 
 - [ ] **Step 6: Commit the Phase 2 deliverable**
 
