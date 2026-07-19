@@ -1166,6 +1166,7 @@ git commit -m "feat: publish reviewed assessments to DataHub"
 - Create: `scripts/verify-northstar.ps1`
 - Create: `services/api/tests/integration/test_datahub_live.py`
 - Modify: `services/api/pyproject.toml`
+- Modify: `services/api/.env.example`
 
 **Interfaces:**
 - Consumes: Docker Desktop and environment variables.
@@ -1177,10 +1178,13 @@ git commit -m "feat: publish reviewed assessments to DataHub"
 # services/api/tests/integration/test_datahub_live.py
 import asyncio
 import os
+import uuid
+from datetime import date
 
 import pytest
 
 from lineageguard_api.domain import ChangeKind, MigrationChange, TableRef
+from lineageguard_api.mcp_client import McpToolClient
 from lineageguard_api.mcp_gateway import McpDataHubGateway
 
 pytestmark = pytest.mark.skipif(os.getenv("LINEAGEGUARD_LIVE_DATAHUB") != "1", reason="set LINEAGEGUARD_LIVE_DATAHUB=1")
@@ -1189,23 +1193,28 @@ pytestmark = pytest.mark.skipif(os.getenv("LINEAGEGUARD_LIVE_DATAHUB") != "1", r
 @pytest.mark.asyncio
 async def test_live_orders_graph_and_controlled_write(live_gateway: McpDataHubGateway, live_tools) -> None:
     # Initial discovery requires core reads and enabled mutations, never
-    # search_documents. Seed a DataHub Document before rediscovery makes that
-    # dynamically hidden tool an integration requirement.
-    discovery_seed = await live_tools.call(
-        "save_document",
-        {
-            "title": "LineageGuard MCP discovery seed",
-            "content": "Enables document-search discovery for live acceptance.",
-        },
-    )
-    assert discovery_seed
-    for attempt in range(5):
-        await live_tools.refresh_tools()
-        if live_tools.has_tool("search_documents"):
-            break
-        if attempt == 4:
-            raise AssertionError("search_documents was not advertised after document seed")
-        await asyncio.sleep(1)
+    # search_documents. Seed a unique, explicitly retained DataHub Document only
+    # when that catalog-dependent tool is absent.
+    available = await live_tools.refresh_tools()
+    assert McpToolClient.required_tools(mutation_enabled=True, save_document_enabled=True, document_exists=False) <= available
+    if not live_tools.has_tool("search_documents"):
+        discovery_id = uuid.uuid4().hex
+        discovery_seed = await live_tools.call(
+            "save_document",
+            {
+                "document_type": "Analysis",
+                "title": f"LineageGuard MCP discovery seed {discovery_id}",
+                "content": "Enables document-search discovery for live acceptance; retained intentionally.",
+            },
+        )
+        assert discovery_seed.get("success") is not False
+        for attempt in range(5):
+            await live_tools.refresh_tools()
+            if live_tools.has_tool("search_documents"):
+                break
+            if attempt == 4:
+                raise AssertionError("search_documents was not advertised after document seed")
+            await asyncio.sleep(1)
 
     candidates = await live_gateway.search_assets(
         TableRef(database="northstar", schema="commerce", name="orders")
@@ -1254,35 +1263,70 @@ async def test_live_orders_graph_and_controlled_write(live_gateway: McpDataHubGa
     assert len(acceptance) == 1
     assert acceptance[0].database == "northstar"
     assert acceptance[0].exact_match is True
-    artifact_id = __import__("uuid").uuid4().hex
+    artifact_id = uuid.uuid4().hex
+    assessment_date = date.today().isoformat()
     document = await live_tools.call("save_document", {"document_type": "Analysis", "title": f"LineageGuard MCP acceptance {artifact_id}", "content": f"Controlled live acceptance artifact {artifact_id}; safe to retain.", "related_assets": [acceptance[0].urn]})
-    properties = await live_tools.call("add_structured_properties", {"entity_urns": [acceptance[0].urn], "property_values": {"urn:li:structuredProperty:lineageguard.latestRisk": ["low"], "urn:li:structuredProperty:lineageguard.assessmentDate": ["2026-07-18"], "urn:li:structuredProperty:lineageguard.assessmentId": [f"acceptance-{artifact_id}"]}})
+    properties = await live_tools.call("add_structured_properties", {"entity_urns": [acceptance[0].urn], "property_values": {"urn:li:structuredProperty:lineageguard.latestRisk": ["low"], "urn:li:structuredProperty:lineageguard.assessmentDate": [assessment_date], "urn:li:structuredProperty:lineageguard.assessmentId": [f"acceptance-{artifact_id}"]}})
 
-    assert document
-    assert properties
+    assert document.get("success") is not False
+    assert properties.get("success") is not False
     found = await live_tools.call("search_documents", {"query": f"LineageGuard MCP acceptance {artifact_id}"})
-    assert found.get("documents")
+    expected_title = f"LineageGuard MCP acceptance {artifact_id}"
+    assert any(
+        isinstance(item.get("entity"), dict)
+        and (item["entity"].get("name") == expected_title or item["entity"].get("title") == expected_title)
+        for item in found.get("searchResults", [])
+    )
 ```
+
+Define `live_tools` and `live_gateway` in this integration module. They construct
+`McpToolClient` with `uvx`, the sole package argument
+`mcp-server-datahub@0.6.0`, GMS URL/token, and explicit mutation/save-document
+flags. No global test fixture currently supplies them. After the property mutation,
+query GMS at `http://localhost:8080/api/graphql` (optionally with the configured
+bearer token), not the UI GraphQL endpoint on port 9002, and assert all three
+property URNs and values on the isolated acceptance dataset.
 
 - [ ] **Step 2: Implement read-only prerequisite checks**
 
-`check-datahub-prereqs.ps1` must verify Docker is running, Docker Compose is available, `uv` exists, ports 5434/8080/9002 are free or owned by the expected containers, and Docker reports at least 8 GB available memory. It must make no changes and exit nonzero with a specific message for each failure.
+`check-datahub-prereqs.ps1` must verify Docker is running, Docker Compose is available, `uv`/`uvx` exist, ports 5434/8080/9002 are free or owned by the expected containers, and Docker reports at least 8 GB available memory. Determine occupied-port ownership from `docker ps` published-port mappings because Windows reports Docker Desktop rather than the individual container PID. It must make no changes and exit nonzero with a specific message for each failure.
 
 - [ ] **Step 3: Implement idempotent start and load scripts**
 
-`start-datahub.ps1` runs `uvx --from "acryl-datahub>=1.6,<1.7" datahub docker quickstart`, polls `http://localhost:8080/health` for up to five minutes, and prints the UI URL. `load-northstar.ps1` starts the demo PostgreSQL service with `docker compose -f demo/compose.yaml up -d postgres`, runs dbt, ingests PostgreSQL/dbt metadata, runs `seed_context.py`, and stops immediately on a failed step. Any subsequent Compose inspection, execution, or teardown in these scripts also uses `docker compose -f demo/compose.yaml ...` from the repository root.
+Every script sets `$ErrorActionPreference = 'Stop'` and uses a helper that checks
+`$LASTEXITCODE` after each native command; PowerShell must not continue after a
+failed Docker, uvx, dbt, ingestion, or test command. `start-datahub.ps1` first runs
+the prerequisite check. If expected Core 1.6.0 GMS/frontend containers are already
+healthy, it prints the URLs and skips quickstart. Otherwise it runs exact
+`uvx --from "acryl-datahub==1.6.0" datahub docker quickstart --version v1.6.0`, polls
+`http://localhost:8080/health` and the frontend for up to five minutes, and prints
+the UI URL. It must never run `down`, `rm`, a reset, or volume deletion.
+
+`load-northstar.ps1` starts only the demo PostgreSQL service with
+`docker compose -f demo/compose.yaml up -d postgres`, waits for health, runs from
+`demo/dbt` both `uvx --from "dbt-core==1.10.*" --with "dbt-postgres==1.9.*" dbt build --profiles-dir .`
+and `dbt docs generate --profiles-dir .`, then from the repository root runs both
+ingestions with `acryl-datahub[postgres,dbt]==1.6.0`, properties upsert with
+`acryl-datahub==1.6.0`, and `seed_context.py` with exact 1.6.0. It stops immediately
+on failure and never deletes generated artifacts or database/catalog state. Any
+Compose inspection also uses `docker compose -f demo/compose.yaml ...` from the
+repository root.
 
 - [ ] **Step 4: Implement MCP graph and controlled-write verification**
 
-`verify-northstar.ps1` sets `LINEAGEGUARD_LIVE_DATAHUB=1` only for the test process and runs the test with `TOOLS_IS_MUTATION_ENABLED=true` and `SAVE_DOCUMENT_TOOL_ENABLED=true` in the MCP process environment. The live fixture first performs fresh-catalog discovery with the Task 1 policy, saves the seed document shown above, then retries `refresh_tools()` up to five times before requiring `search_documents`, accommodating eventual document indexing/advertisement.
+`verify-northstar.ps1` sets `LINEAGEGUARD_LIVE_DATAHUB=1` only for the child test process so the opt-in cannot leak to later shell commands. The integration fixture itself supplies `DATAHUB_GMS_URL`, optional token, `TOOLS_IS_MUTATION_ENABLED=true`, `SAVE_DOCUMENT_TOOL_ENABLED=true`, and the configured parent title to the MCP child process. It first performs discovery with the Task 1 policy, accepts `search_documents` whether already present or absent, conditionally saves the unique seed shown above, then retries `refresh_tools()` up to five times before requiring document search.
 
 ```powershell
-Set-Location services/api
-$env:LINEAGEGUARD_LIVE_DATAHUB='1'
-uv run pytest tests/integration/test_datahub_live.py -v -m integration
+Push-Location services/api
+cmd /d /s /c "set LINEAGEGUARD_LIVE_DATAHUB=1&& uv run pytest tests/integration/test_datahub_live.py -v -s -m integration"
+Pop-Location
 ```
 
-Register the `integration` marker in `pyproject.toml`.
+Register the `integration` marker in `pyproject.toml`. Correct `.env.example` to
+use the settings prefix for application configuration:
+`LINEAGEGUARD_DATAHUB_GMS_URL`, `LINEAGEGUARD_DATAHUB_GMS_TOKEN`,
+`LINEAGEGUARD_DATAHUB_MCP_COMMAND`, and `LINEAGEGUARD_DATAHUB_MCP_PACKAGE`.
+The MCP child environment remains the unprefixed `DATAHUB_GMS_*` contract.
 
 - [ ] **Step 5: Run the complete live acceptance gate**
 
@@ -1295,7 +1339,7 @@ Run:
 .\scripts\verify-northstar.ps1
 ```
 
-Expected: the DataHub UI is available, ingestion succeeds, and the live test finds the database-qualified hero candidate, typed target field, canonical sorted evidence, per-asset owner/quality metadata, and model-input lineage edge. Initial discovery accepts a fresh catalog without `search_documents`; the test saves a document seed and retries discovery refresh before requiring document search. It then performs a controlled real `save_document` plus structured-property write only against the isolated acceptance target. The uniquely titled document is safely retained (DataHub document deletion is not assumed); the test verifies it by search and must never modify the hero target. A separate manual publish creates the hero document and target risk properties.
+Expected: the DataHub UI is available, ingestion succeeds, and the live test finds the database-qualified hero candidate, typed target field, canonical sorted evidence, per-asset ownership, the honest Core 1.6 quality limitation, and the model-input lineage edge. Initial discovery accepts a fresh catalog without `search_documents`; the test conditionally saves a unique document seed only when necessary and retries discovery refresh before requiring document search. It then performs a controlled real `save_document` plus structured-property write only against the isolated acceptance target and reads those values back through GMS GraphQL. The uniquely titled document is safely retained (DataHub document deletion is not assumed); the test verifies it by search and must never modify the hero target. A separate manual publish creates the hero document and target risk properties.
 
 - [ ] **Step 6: Commit the Phase 2 deliverable**
 
@@ -1341,8 +1385,9 @@ git commit -m "test: automate live DataHub acceptance flow"
   score contract.
 - The Northstar Postgres/dbt environment is reproducible from committed files.
 - DataHub displays source datasets, transformations, two dashboards, one ML
-  model, owners, named quality assertions/checks, descriptions, and downstream
-  lineage.
+  model, owners, real named quality assertions, descriptions, and downstream
+  lineage. MCP Core 1.6 does not expose reliable per-asset assertion names, so
+  gateway `quality_checks` remain empty and quality coverage remains honestly zero.
 - Recorded MCP tests cover database-qualified matching, quality/type/field
   provenance, duplicate/permuted canonicalization, conflict rejection, ADD
   COLUMN without a pre-existing field, missing/contradictory CHANGE_TYPE
