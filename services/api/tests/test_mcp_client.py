@@ -103,7 +103,7 @@ def test_discovery_policy_reflects_flags_and_catalog_state(
 @pytest.mark.asyncio
 async def test_refresh_tools_updates_cached_tool_availability_without_starting_process() -> None:
     session = FakeSession(
-        tool_batches=[["search"], ["search", "get_lineage"]],
+        tool_batches=[["search"], ["search", "get_lineage"], ["search"]],
         call_results={},
     )
     client = McpToolClient(config(), session_transport=fake_transport(session))
@@ -114,7 +114,10 @@ async def test_refresh_tools_updates_cached_tool_availability_without_starting_p
     assert await client.refresh_tools() == {"search", "get_lineage"}
     assert client.has_tool("search") is True
     assert client.has_tool("get_lineage") is True
-    assert session.initialized == 2
+    assert await client.refresh_tools() == {"search"}
+    assert client.has_tool("search") is True
+    assert client.has_tool("get_lineage") is False
+    assert session.initialized == 3
 
 
 @pytest.mark.asyncio
