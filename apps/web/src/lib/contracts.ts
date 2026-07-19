@@ -128,3 +128,77 @@ export const analyzeResultSchema = z.discriminatedUnion("status", [
 
 export type Assessment = z.infer<typeof assessmentSchema>;
 export type AnalyzeResult = z.infer<typeof analyzeResultSchema>;
+
+const nullableString = z.string().nullable().optional();
+
+const previewAssetSchema = assetSchema.extend({ matched_field: nullableString }).strict();
+const previewFieldTypeEvidenceSchema = fieldTypeEvidenceSchema.nullable().optional();
+const previewScoreSchema = scoreSchema.extend({
+  type_change_classification: z
+    .enum(["numeric_narrowing", "numeric_widening", "numeric_unchanged", "unknown"])
+    .nullable()
+    .optional(),
+}).strict();
+const previewChangeSchema = changeSchema.extend({
+  table: z.object({ database: nullableString, schema: nullableString, name: z.string() }).strict(),
+  new_column: nullableString,
+  old_type: nullableString,
+  new_type: nullableString,
+  nullable: z.boolean().nullable().optional(),
+}).strict();
+const previewEvidenceSchema = evidenceSchema.extend({
+  target_field_type: previewFieldTypeEvidenceSchema,
+  affected_assets: z.array(previewAssetSchema),
+}).strict();
+
+export const previewAssessmentSchema = assessmentSchema.extend({
+  change: previewChangeSchema,
+  score: previewScoreSchema,
+  evidence: previewEvidenceSchema,
+}).strict();
+
+export const narrativeEditsSchema = z.object({
+  summary: z.string().optional(),
+  rollout_steps: z.array(z.string()).optional(),
+  validation_steps: z.array(z.string()).optional(),
+  rollback_conditions: z.array(z.string()).optional(),
+  recommended_reviewers: z.array(z.string()).optional(),
+  unknowns: z.array(z.string()).optional(),
+}).strict();
+
+export const mutationItemSchema = z.object({
+  tool: z.string(),
+  description: z.string(),
+  arguments: z.record(z.string(), z.unknown()),
+}).strict();
+
+export const publicationPreviewSchema = z.object({
+  digest: z.string(),
+  plan: z.object({ items: z.array(mutationItemSchema) }).strict(),
+  reviewed_assessment: previewAssessmentSchema,
+}).strict();
+
+export const mutationResultSchema = z.object({
+  tool: z.string(),
+  success: z.boolean(),
+  skipped: z.boolean(),
+  response: z.record(z.string(), z.unknown()).nullable(),
+  error: z.string().nullable(),
+}).strict();
+
+export const publishResultSchema = z.object({
+  status: z.enum(["complete", "partial", "failed"]),
+  results: z.array(mutationResultSchema),
+  simulation: z.boolean(),
+}).strict();
+
+export const assessmentHistoryItemSchema = z.object({
+  urn: z.string(),
+  title: z.string(),
+  modified_at: z.string().nullable(),
+}).strict();
+
+export type NarrativeEdits = z.infer<typeof narrativeEditsSchema>;
+export type PublicationPreview = z.infer<typeof publicationPreviewSchema>;
+export type PublishResult = z.infer<typeof publishResultSchema>;
+export type AssessmentHistoryItem = z.infer<typeof assessmentHistoryItemSchema>;

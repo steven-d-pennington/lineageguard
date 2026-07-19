@@ -1,14 +1,14 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { ApiError, analyzeChange } from "@/lib/api";
+import { ApiError, analyzeChange, createPublicationPreview, publishAssessment } from "@/lib/api";
 import { heroAssessment } from "@/test/fixtures";
 
 import { AssessmentWorkspace } from "./assessment-workspace";
 
 vi.mock("@/lib/api", async (importOriginal) => {
   const original = await importOriginal<typeof import("@/lib/api")>();
-  return { ...original, analyzeChange: vi.fn() };
+  return { ...original, analyzeChange: vi.fn(), createPublicationPreview: vi.fn(), publishAssessment: vi.fn() };
 });
 
 const stateWriteTracker = vi.hoisted(() => ({ afterUnmount: 0, unmounted: false }));
@@ -41,6 +41,111 @@ function startAnalysis() {
 }
 
 describe("AssessmentWorkspace", () => {
+  it("previews changed narrative only and publishes the confirmed current digest", async () => {
+    vi.mocked(analyzeChange).mockResolvedValue({ status: "complete", candidates: [], assessment: heroAssessment });
+    vi.mocked(createPublicationPreview).mockResolvedValue({
+      digest: "b".repeat(64),
+      plan: { items: [{ tool: "save_document", description: "Save the approved assessment", arguments: {} }] },
+      reviewed_assessment: heroAssessment,
+    });
+    vi.mocked(publishAssessment).mockResolvedValue({ status: "complete", simulation: false, results: [] });
+    render(<AssessmentWorkspace />);
+
+    startAnalysis();
+    await screen.findByRole("heading", { name: "High risk" });
+    fireEvent.change(screen.getByLabelText("Rollout step 1"), { target: { value: "Deploy after approval." } });
+    fireEvent.click(screen.getByRole("button", { name: "Review publication" }));
+    await screen.findByRole("heading", { name: "Review publication" });
+    expect(createPublicationPreview).toHaveBeenCalledWith(
+      heroAssessment.id,
+      { rollout_steps: ["Deploy after approval.", heroAssessment.rollout_steps[1]] },
+      expect.any(AbortSignal),
+    );
+    expect(screen.getByRole("button", { name: "Publish assessment" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("checkbox", { name: /I reviewed these DataHub changes/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Publish assessment" }));
+
+    await screen.findByRole("heading", { name: "Published to DataHub" });
+    expect(publishAssessment).toHaveBeenCalledWith(heroAssessment.id, "b".repeat(64), expect.any(AbortSignal));
+  });
+
+  it("requires a fresh preview after a stale publication response", async () => {
+    vi.mocked(analyzeChange).mockResolvedValue({ status: "complete", candidates: [], assessment: heroAssessment });
+    vi.mocked(createPublicationPreview).mockResolvedValue({ digest: "c".repeat(64), plan: { items: [] }, reviewed_assessment: heroAssessment });
+    vi.mocked(publishAssessment).mockRejectedValue(new ApiError(409, "Stale", "stale_publication_preview", "Stale"));
+    render(<AssessmentWorkspace />);
+
+    startAnalysis();
+    await screen.findByRole("heading", { name: "High risk" });
+    fireEvent.click(screen.getByRole("button", { name: "Review publication" }));
+    await screen.findByRole("checkbox", { name: /I reviewed these DataHub changes/i });
+    fireEvent.click(screen.getByRole("checkbox", { name: /I reviewed these DataHub changes/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Publish assessment" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Generate a new preview before publishing.");
+    expect(screen.queryByText("c".repeat(64))).not.toBeInTheDocument();
+  });
+
+  it("discards a stale preview response after a new assessment begins", async () => {
+    let resolvePreview!: (value: { digest: string; plan: { items: []; }; reviewed_assessment: typeof heroAssessment }) => void;
+    vi.mocked(analyzeChange).mockResolvedValue({ status: "complete", candidates: [], assessment: heroAssessment });
+    vi.mocked(createPublicationPreview).mockReturnValue(new Promise((resolve) => { resolvePreview = resolve; }));
+    render(<AssessmentWorkspace />);
+
+    startAnalysis();
+    await screen.findByRole("heading", { name: "High risk" });
+    fireEvent.click(screen.getByRole("button", { name: "Review publication" }));
+    fireEvent.click(screen.getByRole("button", { name: "Analyze change" }));
+    await act(async () => { resolvePreview({ digest: "d".repeat(64), plan: { items: [] }, reviewed_assessment: heroAssessment }); });
+
+    expect(screen.queryByRole("heading", { name: "Review publication" })).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "High risk" })).toBeVisible();
+  });
+
+  it("uses truthful simulation and partial-publication outcome wording", async () => {
+    vi.mocked(analyzeChange).mockResolvedValue({ status: "complete", candidates: [], assessment: heroAssessment });
+    vi.mocked(createPublicationPreview).mockResolvedValue({ digest: "e".repeat(64), plan: { items: [] }, reviewed_assessment: heroAssessment });
+    vi.mocked(publishAssessment).mockResolvedValue({
+      status: "partial",
+      simulation: true,
+      results: [
+        { tool: "save_document", success: true, skipped: false, response: {}, error: null },
+        { tool: "add_structured_properties", success: false, skipped: false, response: null, error: "denied" },
+        { tool: "notify", success: false, skipped: true, response: null, error: "not run" },
+      ],
+    });
+    render(<AssessmentWorkspace />);
+
+    startAnalysis();
+    await screen.findByRole("heading", { name: "High risk" });
+    fireEvent.click(screen.getByRole("button", { name: "Review publication" }));
+    fireEvent.click(await screen.findByRole("checkbox", { name: /I reviewed these DataHub changes/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Publish assessment" }));
+
+    expect(await screen.findByRole("heading", { name: "Publication recorded in fixture mode" })).toBeVisible();
+    expect(screen.getByText("No DataHub write occurred.")).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Successful tools" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Failed tools" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Skipped tools" })).toBeVisible();
+    expect(screen.queryByText("Published to DataHub")).not.toBeInTheDocument();
+  });
+
+  it("does not offer a publication retry after DataHub saves before history refresh fails", async () => {
+    vi.mocked(analyzeChange).mockResolvedValue({ status: "complete", candidates: [], assessment: heroAssessment });
+    vi.mocked(createPublicationPreview).mockResolvedValue({ digest: "f".repeat(64), plan: { items: [] }, reviewed_assessment: heroAssessment });
+    vi.mocked(publishAssessment).mockRejectedValue(new ApiError(503, "Saved", "integration_unavailable", "Assessment document was saved, but DataHub history discovery is unavailable."));
+    render(<AssessmentWorkspace />);
+
+    startAnalysis();
+    await screen.findByRole("heading", { name: "High risk" });
+    fireEvent.click(screen.getByRole("button", { name: "Review publication" }));
+    fireEvent.click(await screen.findByRole("checkbox", { name: /I reviewed these DataHub changes/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Publish assessment" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("may already be saved in DataHub");
+    expect(screen.queryByRole("button", { name: "Review publication" })).not.toBeInTheDocument();
+  });
+
   it("retries the same SQL with an explicitly selected candidate URN", async () => {
     vi.mocked(analyzeChange)
       .mockResolvedValueOnce({

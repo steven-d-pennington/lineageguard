@@ -363,6 +363,85 @@ a {
   opacity: 0.55;
 }
 
+.publication-review,
+.publication-outcome,
+.assessment-history {
+  position: relative;
+  z-index: 1;
+  padding: clamp(1.25rem, 3vw, 2.5rem) 0;
+  border-top: 1px solid var(--carbon);
+}
+
+.publication-review h2,
+.publication-outcome h2,
+.assessment-history h1,
+.assessment-history h2 {
+  margin: 0;
+  font-family: var(--font-display), sans-serif;
+  font-size: 2rem;
+}
+
+.publication-review code,
+.publication-outcome code,
+.assessment-history code,
+.preview-digest span,
+.publication-review summary {
+  font-family: var(--font-mono), monospace;
+}
+
+.preview-digest code,
+.publication-review pre {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.publication-review ol,
+.publication-review fieldset,
+.assessment-history form,
+.assessment-history ul,
+.publication-outcome section {
+  margin: 1rem 0 0;
+  padding: 0;
+  border: 0;
+}
+
+.publication-review li,
+.assessment-history li {
+  display: grid;
+  gap: 0.45rem;
+  padding: 0.8rem 0;
+  border-top: 1px solid var(--rule);
+}
+
+.publication-review button,
+.assessment-history button,
+.assessment-result > button {
+  min-height: 2.5rem;
+  margin-top: 1rem;
+  border: 1px solid var(--blueprint);
+  background: var(--blueprint);
+  color: var(--surface);
+  padding: 0.5rem 0.75rem;
+  font: 0.8125rem/1.35 var(--font-mono), monospace;
+}
+
+.publication-review button:disabled,
+.assessment-history button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.assessment-history input {
+  display: block;
+  width: min(100%, 52rem);
+  margin-top: 0.45rem;
+  border: 0;
+  border-bottom: 1px solid var(--carbon);
+  background: transparent;
+  color: var(--carbon);
+  font: 0.875rem/1.5 var(--font-mono), monospace;
+}
+
 .visually-hidden {
   position: absolute;
   width: 1px;

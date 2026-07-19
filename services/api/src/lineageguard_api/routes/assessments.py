@@ -4,7 +4,7 @@ from fastapi import APIRouter, Request
 from pydantic import BaseModel, ConfigDict, StrictBool
 
 from lineageguard_api.domain import AnalyzeResult, AssessmentHistoryItem, PublicationPreview, PublishResult
-from lineageguard_api.errors import ExplicitConfirmationRequiredError, StalePublicationPreviewError
+from lineageguard_api.errors import ExplicitConfirmationRequiredError
 from lineageguard_api.publication import (
     NarrativeEdits,
     create_preview,
@@ -47,9 +47,9 @@ async def publication_preview(
 async def publish(assessment_id: str, payload: PublishRequest, request: Request) -> PublishResult:
     if payload.confirmed is not True:
         raise ExplicitConfirmationRequiredError("Publication requires confirmed=true.")
-    preview = request.app.state.assessment_repository.get_preview(assessment_id)
-    if payload.preview_digest != preview.digest:
-        raise StalePublicationPreviewError("Publication preview is missing, stale, or does not match.")
+    preview = request.app.state.assessment_repository.consume_preview(
+        assessment_id, payload.preview_digest
+    )
     result = await execute_mutation_plan(preview.plan.model_copy(deep=True), request.app.state.publication_tools)
     if (
         not result.simulation

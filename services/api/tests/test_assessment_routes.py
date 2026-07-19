@@ -70,6 +70,44 @@ async def test_fixture_routes_publish_only_the_stored_preview_with_explicit_simu
 
 
 @pytest.mark.asyncio
+async def test_publish_consumes_a_matching_preview_before_the_mutation_runs() -> None:
+    app = create_app()
+    calls: list[str] = []
+
+    class FailingTools:
+        simulation = False
+
+        async def call(self, name: str, _arguments: dict[str, object]) -> dict[str, object]:
+            calls.append(name)
+            raise OSError("DataHub write failed")
+
+    app.state.publication_tools = FailingTools()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
+    ) as client:
+        analyzed = await client.post(
+            "/api/assessments/analyze",
+            json={"sql": "ALTER TABLE commerce.orders RENAME COLUMN customer_id TO buyer_id;"},
+        )
+        assessment_id = analyzed.json()["assessment"]["id"]
+        preview = await client.post(f"/api/assessments/{assessment_id}/publication-preview", json={})
+        first = await client.post(
+            f"/api/assessments/{assessment_id}/publish",
+            json={"preview_digest": preview.json()["digest"], "confirmed": True},
+        )
+        retry = await client.post(
+            f"/api/assessments/{assessment_id}/publish",
+            json={"preview_digest": preview.json()["digest"], "confirmed": True},
+        )
+
+    assert first.status_code == 200
+    assert first.json()["status"] == "failed"
+    assert retry.status_code == 409
+    assert retry.json()["code"] == "stale_publication_preview"
+    assert calls == ["save_document"]
+
+
+@pytest.mark.asyncio
 async def test_publish_requires_strict_confirmation_before_preview_lookup() -> None:
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=create_app()), base_url="http://test"

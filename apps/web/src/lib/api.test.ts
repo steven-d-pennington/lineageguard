@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { analyzeChange, ApiError } from "./api";
-import { analyzeResultSchema } from "./contracts";
+import { analyzeChange, ApiError, createPublicationPreview, getHistory, publishAssessment } from "./api";
+import { analyzeResultSchema, publicationPreviewSchema } from "./contracts";
 
 const completeResult = {
   status: "complete",
@@ -134,6 +134,34 @@ describe("analyzeChange", () => {
     const abort = new DOMException("The operation was aborted.", "AbortError");
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(abort));
     await expect(analyzeChange("ALTER TABLE orders ADD COLUMN note text;")).rejects.toBe(abort);
+    vi.unstubAllGlobals();
+  });
+});
+
+describe("publication and history clients", () => {
+  it("sends only narrative edits to preview and only digest plus strict confirmation to publish", async () => {
+    const preview = { digest: "d".repeat(64), plan: { items: [] }, reviewed_assessment: { ...completeResult.assessment, change: { ...completeResult.assessment.change, new_column: null } } };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify(preview), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ status: "complete", results: [], simulation: false }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await createPublicationPreview("assessment-1", { summary: "Approved", rollout_steps: undefined });
+    await publishAssessment("assessment-1", preview.digest);
+
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ summary: "Approved" });
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ preview_digest: preview.digest, confirmed: true });
+    expect(publicationPreviewSchema.parse(preview).reviewed_assessment.change.new_column).toBeNull();
+    expect(() => analyzeResultSchema.parse({ ...completeResult, assessment: preview.reviewed_assessment })).toThrow();
+    vi.unstubAllGlobals();
+  });
+
+  it("requires an asset URN and uses operation-specific malformed-response errors", async () => {
+    await expect(getHistory(" ")).rejects.toThrow("asset URN");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("not-json", { status: 503 })));
+    await expect(getHistory("urn:li:dataset:orders")).rejects.toEqual(new ApiError(503, "History request failed with status 503"));
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify([{ urn: "urn:one", title: "One", modified_at: 123 }]), { status: 200 })));
+    await expect(getHistory("urn:li:dataset:orders")).rejects.toThrow();
     vi.unstubAllGlobals();
   });
 });

@@ -28,3 +28,16 @@ class InMemoryAssessmentRepository:
             return self._previews[assessment_id].model_copy(deep=True)
         except KeyError as exc:
             raise StalePublicationPreviewError("No current publication preview exists.") from exc
+
+    def consume_preview(self, assessment_id: str, digest: str) -> PublicationPreview:
+        """Return a matching preview exactly once before a write can begin."""
+        self.get(assessment_id)
+        try:
+            preview = self._previews.pop(assessment_id)
+        except KeyError as exc:
+            raise StalePublicationPreviewError("No current publication preview exists.") from exc
+        if preview.digest != digest:
+            raise StalePublicationPreviewError(
+                "Publication preview is missing, stale, or does not match."
+            )
+        return preview.model_copy(deep=True)
