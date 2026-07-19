@@ -1,15 +1,9 @@
 import { defineConfig } from "@playwright/test";
 
-import { resolveE2ePorts } from "./src/lib/e2e-config";
+import { resolveE2eMode, resolveE2ePorts } from "./src/lib/e2e-config";
 
-const mode = process.env.LINEAGEGUARD_E2E_MODE ?? "fixture";
-const validModes = new Set(["fixture", "live", "live-write"]);
-
-if (!validModes.has(mode)) {
-  throw new Error("LINEAGEGUARD_E2E_MODE must be fixture, live, or live-write.");
-}
-
-const live = mode !== "fixture";
+const mode = resolveE2eMode(process.env);
+const live = mode === "live";
 const { apiPort, webPort } = resolveE2ePorts(process.env);
 const apiUrl = `http://127.0.0.1:${apiPort}`;
 const webUrl = `http://127.0.0.1:${webPort}`;
@@ -21,10 +15,6 @@ const requiredLiveVariables = [
 
 if (live && requiredLiveVariables.some((name) => !process.env[name])) {
   throw new Error("Live Playwright requires prefixed DataHub GMS and MCP connection variables.");
-}
-
-if (mode === "live-write" && process.env.LINEAGEGUARD_LIVE_WRITE_AUTHORIZED !== "true") {
-  throw new Error("live-write Playwright requires explicit LINEAGEGUARD_LIVE_WRITE_AUTHORIZED=true authorization.");
 }
 
 const apiEnvironment: Record<string, string> = live
@@ -56,7 +46,7 @@ export default defineConfig({
     trace: "retain-on-failure",
   },
   projects: live
-    ? [{ name: mode, testMatch: mode === "live-write" ? "**/*.live-write.spec.ts" : "**/*.live.spec.ts" }]
+    ? [{ name: "live", testMatch: "**/*.live.spec.ts" }]
     : [{ name: "fixture", testMatch: "**/*.fixture.spec.ts" }],
   webServer: [
     {

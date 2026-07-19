@@ -8,4 +8,4 @@ The committed screenshots are generated from the self-contained **fixture** Play
 - `04-publication-preview.png` — exact fixture publication preview before confirmation.
 - `05-fixture-publication-result.png` — explicit fixture simulation result stating that no DataHub write occurred.
 
-Do not use these screenshots as proof of a live DataHub mutation. A DataHub-document screenshot is intentionally absent: it is allowed only after an explicitly authorized `live-write` acceptance against its isolated target.
+Do not use these screenshots as proof of a live DataHub mutation. A DataHub-document screenshot is intentionally absent: browser `live-write` mode is disabled until a dedicated isolated-target, document/search/property-readback harness exists and is separately authorized. The existing isolated API integration acceptance remains the only controlled-write proof.

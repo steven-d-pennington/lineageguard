@@ -7,7 +7,7 @@
 - [ ] Confirm team attribution and individual contributions.
 - [ ] Review Devpost title, description, technologies, screenshots, and prior-work disclosure.
 - [ ] Confirm that fixture screenshots are labeled as fixture simulation, not live DataHub evidence.
-- [ ] Confirm that any live DataHub document screenshot came only from an authorized isolated live-write acceptance.
+- [ ] Keep browser live writes disabled until a dedicated isolated-target, document/search/property-readback harness is implemented and authorized; the existing isolated API integration acceptance is the only proven controlled-write path.
 - [ ] Confirm no secrets, local `.env` files, test results, or credentials are included in the repository.
 - [ ] Submit the final Devpost form (human-owned action).
 - [ ] Save the submission receipt/confirmation (human-owned action).

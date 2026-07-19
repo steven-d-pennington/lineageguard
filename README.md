@@ -55,7 +55,7 @@ $env:LINEAGEGUARD_DATAHUB_MCP_PACKAGE = 'mcp-server-datahub@0.6.0'
 .\scripts\start-lineageguard.ps1 -Mode mcp
 ```
 
-Live browser testing stops at the publication preview. A live write requires explicit user authorization, an isolated acceptance target, returned document discovery, and GMS readback of all three structured properties. It is intentionally not part of the normal demo or local gate.
+Live browser testing stops at the publication preview. `LINEAGEGUARD_E2E_MODE=live-write` fails closed: controlled browser writes are unavailable until a dedicated isolated-target, document/search/property-readback harness is implemented and separately user-authorized. The existing isolated API integration acceptance is the only proven controlled-write path; it is not part of the normal demo or local gate.
 
 ## Northstar load
 

@@ -31,7 +31,7 @@ Publication is a server-side, human-confirmed workflow. It creates a digest for 
 | `save_document` | Store the assessment document related to the target asset. |
 | `add_structured_properties` | Write latest risk, assessment date, and assessment ID properties. |
 
-In fixture mode, `FixturePublicationTools` simulates those calls in memory and returns `simulation: true`; no DataHub write happens. In MCP mode these are real mutations, so the normal live browser test stops before Publish. Only an explicitly authorized, isolated `live-write` acceptance may publish, then it must verify the returned document and all three GMS structured-property values.
+In fixture mode, `FixturePublicationTools` simulates those calls in memory and returns `simulation: true`; no DataHub write happens. In MCP mode these are real mutations, so the normal live browser test stops before Publish. `LINEAGEGUARD_E2E_MODE=live-write` is intentionally disabled and fails closed until a dedicated isolated-target, document/search/property-readback browser harness exists and receives separate authorization. The existing isolated API integration acceptance is the only proven controlled-write path and verifies the returned document plus all three GMS structured-property values.
 
 ## Local process boundary
 

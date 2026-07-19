@@ -100,11 +100,48 @@ function Wait-Healthy {
 }
 
 function Stop-StartedListener {
-    param([int]$Port)
+    param(
+        [int]$Port,
+        [string]$ExpectedCommandPath
+    )
 
     $listener = Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($listener) {
-        Stop-Process -Id $listener.OwningProcess -Force
+    if (-not $listener) {
+        return
+    }
+
+    $processInfo = Get-CimInstance Win32_Process -Filter "ProcessId=$($listener.OwningProcess)" -ErrorAction SilentlyContinue
+    if ($null -eq $processInfo -or [string]::IsNullOrWhiteSpace($processInfo.CommandLine) -or $processInfo.CommandLine.IndexOf($ExpectedCommandPath, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+        Write-Warning "Refusing to stop listener $($listener.OwningProcess) on port $Port because it was not proven to belong to LineageGuard."
+        return
+    }
+
+    Stop-Process -Id $listener.OwningProcess -Force
+}
+
+function Stop-StartedProcess {
+    param([System.Diagnostics.Process]$Process)
+
+    if ($Process -and -not $Process.HasExited) {
+        Stop-Process -Id $Process.Id -Force
+    }
+}
+
+function Remove-StartedProcesses {
+    param(
+        [System.Diagnostics.Process]$ApiProcess,
+        [System.Diagnostics.Process]$WebProcess,
+        [bool]$ApiLaunched,
+        [bool]$WebLaunched
+    )
+
+    if ($WebLaunched) {
+        Stop-StartedListener -Port $WebPort -ExpectedCommandPath $webRoot
+        Stop-StartedProcess $WebProcess
+    }
+    if ($ApiLaunched) {
+        Stop-StartedListener -Port $ApiPort -ExpectedCommandPath $apiRoot
+        Stop-StartedProcess $ApiProcess
     }
 }
 
@@ -141,18 +178,18 @@ else {
 
 $apiProcess = $null
 $webProcess = $null
-$apiHealthy = $false
-$webHealthy = $false
+$apiLaunched = $false
+$webLaunched = $false
 try {
     $apiUrl = "http://127.0.0.1:$ApiPort"
     $webUrl = "http://127.0.0.1:$WebPort"
     $apiProcess = Start-HiddenProcess -FileName 'uv' -WorkingDirectory $apiRoot -Arguments @('run', 'uvicorn', 'lineageguard_api.app:app', '--host', '127.0.0.1', '--port', "$ApiPort") -Environment $apiEnvironment
+    $apiLaunched = $true
     Wait-Healthy -Uri "$apiUrl/api/health" -Name 'LineageGuard API'
-    $apiHealthy = $true
 
     $webProcess = Start-HiddenCmdProcess -FileName 'npm.cmd' -WorkingDirectory $webRoot -Arguments @('run', 'dev', '--', '--hostname', '127.0.0.1', '--port', "$WebPort") -Environment @{ NEXT_PUBLIC_API_BASE_URL = $apiUrl }
+    $webLaunched = $true
     Wait-Healthy -Uri $webUrl -Name 'LineageGuard web app'
-    $webHealthy = $true
 
     $apiListener = Get-NetTCPConnection -State Listen -LocalPort $ApiPort -ErrorAction Stop | Select-Object -First 1
     $webListener = Get-NetTCPConnection -State Listen -LocalPort $WebPort -ErrorAction Stop | Select-Object -First 1
@@ -162,8 +199,6 @@ try {
     Write-Host "Cleanup: Stop-Process -Id $($apiListener.OwningProcess), $($webListener.OwningProcess)"
 }
 catch {
-    if ($webHealthy) { Stop-StartedListener $WebPort }
-    if ($apiHealthy) { Stop-StartedListener $ApiPort }
-    elseif ($apiProcess -and -not $apiProcess.HasExited) { Stop-Process -Id $apiProcess.Id -Force }
+    Remove-StartedProcesses -ApiProcess $apiProcess -WebProcess $webProcess -ApiLaunched $apiLaunched -WebLaunched $webLaunched
     throw
 }
