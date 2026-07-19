@@ -27,3 +27,43 @@ class MigrationChange(BaseModel):
     new_type: str | None = None
     nullable: bool | None = None
     source_sql: str
+
+
+class AssetRef(BaseModel):
+    urn: str
+    name: str
+    entity_type: str
+    hop: int = 0
+    owner_names: list[str] = Field(default_factory=list)
+    critical: bool = False
+    matched_field: str | None = None
+
+
+class EvidenceBundle(BaseModel):
+    target_urn: str
+    target_name: str = ""
+    affected_assets: list[AssetRef] = Field(default_factory=list)
+    downstream_count: int
+    dashboard_count: int
+    ml_asset_count: int
+    critical_count: int
+    owner_coverage: float = Field(ge=0, le=1)
+    quality_coverage: float = Field(ge=0, le=1)
+    field_lineage_available: bool
+    prior_warning_count: int = 0
+    unknowns: list[str] = Field(default_factory=list)
+
+
+class ScoreFactor(BaseModel):
+    code: str
+    label: str
+    points: int
+    evidence_urns: list[str] = Field(default_factory=list)
+
+
+class ScoreCard(BaseModel):
+    risk_score: int = Field(ge=0, le=100)
+    risk_label: str
+    confidence_score: int = Field(ge=0, le=100)
+    confidence_label: str
+    risk_factors: list[ScoreFactor]
