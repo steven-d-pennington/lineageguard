@@ -348,6 +348,8 @@ git commit -m "feat: submit typed migration assessments"
 - Create: `apps/web/src/components/safety-plan.tsx`
 - Create: `apps/web/src/components/risk-header.test.tsx`
 - Create: `apps/web/src/test/fixtures.ts`
+- Modify: `apps/web/src/components/assessment-workspace.tsx`
+- Modify: `apps/web/src/components/app-shell.tsx`
 - Modify: `apps/web/src/app/page.tsx`
 - Modify: `apps/web/src/app/globals.css`
 
@@ -368,14 +370,19 @@ import { heroAssessment } from "@/test/fixtures";
 it("leads with risk, confidence, and business impact", () => {
   render(<RiskHeader assessment={heroAssessment} />);
   expect(screen.getByRole("heading", { name: /high risk/i })).toBeVisible();
-  expect(screen.getByText(/confidence: medium/i)).toBeVisible();
+  expect(screen.getByText(/confidence: high.*91\/100/i)).toBeVisible();
   expect(screen.getByText(/4 datasets, 2 dashboards, and 1 ml model/i)).toBeVisible();
 });
 ```
 
+The hero fixture is the API's canonical Northstar assessment and must parse through
+`assessmentSchema`: High risk `61/100`, High confidence `91/100`, four datasets,
+two dashboards, one ML model, and one critical asset. Preserve omitted optional
+fields while retaining required default arrays.
+
 - [ ] **Step 2: Implement progress as evidence stages, not simulated percentages**
 
-`AnalysisProgress` renders these ordered states: `Parsed schema change`, `Matched DataHub asset`, `Traced downstream lineage`, `Checked affected assets`, `Found owners and quality signals`, `Prepared safety plan`. Advance stages only when the client has actual corresponding state; while a single HTTP request is pending, use an indeterminate trace with the current honest label `Querying DataHub context`.
+`AnalysisProgress` renders these ordered states: `Parsed schema change`, `Matched DataHub asset`, `Traced downstream lineage`, `Checked affected assets`, `Found owners and quality signals`, `Prepared safety plan`. Advance stages only when the client has actual corresponding state; while a single HTTP request is pending, expose only an indeterminate polite status with the honest label `Querying DataHub context`. A completed zero-lineage response remains uncertain evidence, never a safe result.
 
 - [ ] **Step 3: Implement the risk thesis and evidence surface**
 
@@ -395,17 +402,32 @@ export function RiskHeader({ assessment }: { assessment: Assessment }) {
 }
 ```
 
-`EvidencePanel` groups risk factors, claims, owners, and unknowns. Each claim provides a `Show DataHub evidence` disclosure listing its URNs. `SafetyPlan` uses reorder-free editable text rows for rollout, validation, and rollback; editing never changes deterministic fields.
+`EvidencePanel` groups risk factors, claims, owners, and unknowns in native lists. Each claim provides a `Show DataHub evidence` disclosure listing its exact URNs; do not invent DataHub URLs. Risk factors without evidence URNs are labeled as rule-based, quality-check names are metadata rather than passed checks, and owners are contacts rather than inferred approvers. Render factual gaps once from `assessment.unknowns`. `SafetyPlan` uses labeled, reorder-free editable text rows for rollout, validation, and rollback, emits copied arrays, and never changes deterministic fields.
 
 - [ ] **Step 4: Compose the page's state machine**
 
-Use a single discriminated state in `page.tsx`: `editing`, `analyzing`, `needs_asset_confirmation`, `complete`, or `error`. An MCP error message must say `DataHub could not be reached. Check the configured connection and try again.` Unsupported SQL must list the four supported operations. Do not show fixture evidence after a live failure.
+Keep `page.tsx` a Server Component that renders the client `AssessmentWorkspace`.
+Extend the workspace's single discriminated state to `editing`, `analyzing`,
+`needs_asset_confirmation`, `complete`, or `error`; do not move state or callbacks
+across the Server/Client boundary. Candidate confirmation uses a labeled radio
+fieldset showing qualified name, platform, and database, then resubmits the same SQL
+with the selected URN. An MCP error message must say `DataHub could not be reached.
+Check the configured connection and try again.` Unsupported SQL must list the four
+supported operations. Clear old assessment evidence before every request and error,
+and reject stale completions. Replace the shell's unconditional `DataHub connected`
+text with neutral `DataHub evidence` unless a separately verified health state exists.
 
 - [ ] **Step 5: Verify component, responsive, and reduced-motion behavior**
 
 Run: `npm run test -- --run && npm run lint && npm run build`
 
-Expected: tests pass; at 360 px the SQL editor precedes the result; no horizontal page scroll; reduced-motion mode disables trace animation.
+Expected: tests cover exact hero risk/impact, truthful pending/completed progress,
+claim evidence disclosure, rule-based factors, immutable safety edits, candidate
+selection/retry, not-found/unsupported/503 errors, and stale-request clearing. At
+360 px the SQL editor precedes the result; `minmax(0, 1fr)`, `min-width: 0`, and URN
+wrapping prevent horizontal page scroll. Reduced-motion mode sets progress/trace
+animation to `none`. Do not use signal amber as normal-size text on white because
+that token does not meet AA contrast there.
 
 - [ ] **Step 6: Commit the result workflow**
 
