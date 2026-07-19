@@ -14,7 +14,13 @@ export function AssessmentWorkspace() {
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<AnalyzeResult | null>(null);
 
-  useEffect(() => () => controllerRef.current?.abort(), []);
+  useEffect(
+    () => () => {
+      controllerRef.current?.abort();
+      requestIdRef.current += 1;
+    },
+    [],
+  );
 
   async function handleAnalyze(sql: string) {
     controllerRef.current?.abort();
