@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ApiError, analyzeChange } from "@/lib/api";
-import type { AnalyzeResult } from "@/lib/contracts";
+import { heroAssessment } from "@/test/fixtures";
 
 import { AssessmentWorkspace } from "./assessment-workspace";
 
@@ -20,9 +20,7 @@ vi.mock("react", async (importOriginal) => {
     useState<T>(initialState: T | (() => T)) {
       const [state, setState] = original.useState(initialState);
       const trackedSetState: typeof setState = (nextState) => {
-        if (stateWriteTracker.unmounted) {
-          stateWriteTracker.afterUnmount += 1;
-        }
+        if (stateWriteTracker.unmounted) stateWriteTracker.afterUnmount += 1;
         setState(nextState);
       };
       return [state, trackedSetState] as const;
@@ -37,131 +35,114 @@ afterEach(() => {
   stateWriteTracker.unmounted = false;
 });
 
+function startAnalysis() {
+  fireEvent.click(screen.getByRole("button", { name: "Dangerous column rename" }));
+  fireEvent.click(screen.getByRole("button", { name: "Analyze change" }));
+}
+
 describe("AssessmentWorkspace", () => {
-  it("aborts an in-flight analysis when unmounted", () => {
-    const pending = new Promise<never>(() => {});
-    vi.mocked(analyzeChange).mockReturnValue(pending);
-    const { unmount } = render(<AssessmentWorkspace />);
+  it("retries the same SQL with an explicitly selected candidate URN", async () => {
+    vi.mocked(analyzeChange)
+      .mockResolvedValueOnce({
+        status: "needs_asset_confirmation",
+        candidates: [
+          { urn: "urn:one", name: "orders", platform: "postgres", database: "northstar", qualified_name: "northstar.commerce.orders", exact_match: false },
+          { urn: "urn:two", name: "orders", platform: "postgres", database: "warehouse", qualified_name: "warehouse.commerce.orders", exact_match: false },
+        ],
+      })
+      .mockResolvedValueOnce({ status: "complete", candidates: [], assessment: heroAssessment });
+    render(<AssessmentWorkspace />);
 
-    fireEvent.click(screen.getByRole("button", { name: "Dangerous column rename" }));
-    fireEvent.click(screen.getByRole("button", { name: "Analyze change" }));
+    startAnalysis();
+    await screen.findByRole("group", { name: "Confirm DataHub asset" });
+    expect(screen.getByLabelText(/northstar\.commerce\.orders.*postgres.*northstar/i)).not.toBeChecked();
+    fireEvent.click(screen.getByLabelText(/warehouse\.commerce\.orders.*postgres.*warehouse/i));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm asset and analyze" }));
 
-    const signal = vi.mocked(analyzeChange).mock.calls[0][2];
-    expect(signal?.aborted).toBe(false);
-    unmount();
-    expect(signal?.aborted).toBe(true);
+    await waitFor(() => expect(screen.getByRole("heading", { name: "High risk" })).toBeVisible());
+    expect(analyzeChange).toHaveBeenNthCalledWith(
+      2,
+      expect.stringContaining("RENAME COLUMN customer_id TO buyer_id"),
+      "urn:two",
+      expect.any(AbortSignal),
+    );
   });
 
-  it("does not write state when an aborted request resolves after unmount", async () => {
-    let resolveRequest!: (result: AnalyzeResult) => void;
-    const pending = new Promise<AnalyzeResult>((resolve) => {
-      resolveRequest = resolve;
-    });
-    vi.mocked(analyzeChange).mockReturnValue(pending);
-    const { unmount } = render(<AssessmentWorkspace />);
+  it.each([
+    ["asset_not_found", { status: "asset_not_found" as const, candidates: [], message: "No DataHub asset matched this table." }, "No DataHub asset matched this table."],
+    ["unsupported SQL", new ApiError(422, "Unsupported", "unsupported_migration", "Unsupported"), "Supported SQL operations: add, rename, drop, and change-type."],
+    ["503 DataHub failure", new ApiError(503, "Gateway unavailable", "datahub_unavailable", "Gateway unavailable"), "DataHub could not be reached. Check the configured connection and try again."],
+  ])("shows a truthful %s error without a result", async (_name, response, expected) => {
+    if (response instanceof Error) {
+      vi.mocked(analyzeChange).mockRejectedValue(response);
+    } else {
+      vi.mocked(analyzeChange).mockResolvedValue(response);
+    }
+    render(<AssessmentWorkspace />);
 
-    fireEvent.click(screen.getByRole("button", { name: "Dangerous column rename" }));
-    fireEvent.click(screen.getByRole("button", { name: "Analyze change" }));
+    startAnalysis();
 
-    stateWriteTracker.unmounted = true;
-    unmount();
-    await act(async () => {
-      resolveRequest({
-        status: "asset_not_found",
-        candidates: [],
-        message: "Late result.",
-      });
-      await pending;
-    });
-
-    expect(stateWriteTracker.afterUnmount).toBe(0);
+    expect(await screen.findByRole("alert")).toHaveTextContent(expected);
+    expect(screen.queryByRole("heading", { name: /risk/i })).not.toBeInTheDocument();
+    expect(screen.queryByText("Querying DataHub context.")).not.toBeInTheDocument();
   });
 
-  it("aborts a superseded request and ignores its late result", async () => {
-    let resolveFirst!: (result: AnalyzeResult) => void;
-    let resolveSecond!: (result: AnalyzeResult) => void;
-    const first = new Promise<AnalyzeResult>((resolve) => {
-      resolveFirst = resolve;
-    });
-    const second = new Promise<AnalyzeResult>((resolve) => {
-      resolveSecond = resolve;
-    });
+  it("clears prior evidence before a new request that fails", async () => {
+    vi.mocked(analyzeChange)
+      .mockResolvedValueOnce({ status: "complete", candidates: [], assessment: heroAssessment })
+      .mockRejectedValueOnce(new ApiError(503, "Gateway unavailable", "datahub_unavailable", "Gateway unavailable"));
+    render(<AssessmentWorkspace />);
+
+    startAnalysis();
+    expect(await screen.findByRole("heading", { name: "High risk" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Analyze change" }));
+
+    expect(screen.queryByRole("heading", { name: "High risk" })).not.toBeInTheDocument();
+    expect(await screen.findByRole("alert")).toHaveTextContent("DataHub could not be reached. Check the configured connection and try again.");
+  });
+
+  it("aborts a superseded request and ignores its stale completion", async () => {
+    let resolveFirst!: (value: { status: "complete"; candidates: []; assessment: typeof heroAssessment }) => void;
+    let resolveSecond!: (value: { status: "asset_not_found"; candidates: []; message: string }) => void;
+    const first = new Promise<{ status: "complete"; candidates: []; assessment: typeof heroAssessment }>((resolve) => { resolveFirst = resolve; });
+    const second = new Promise<{ status: "asset_not_found"; candidates: []; message: string }>((resolve) => { resolveSecond = resolve; });
     vi.mocked(analyzeChange).mockReturnValueOnce(first).mockReturnValueOnce(second);
     const { container } = render(<AssessmentWorkspace />);
 
     fireEvent.click(screen.getByRole("button", { name: "Dangerous column rename" }));
     const form = container.querySelector("form");
     expect(form).not.toBeNull();
-    act(() => {
-      fireEvent.submit(form!);
-      fireEvent.submit(form!);
-    });
-
-    expect(analyzeChange).toHaveBeenCalledTimes(2);
+    act(() => { fireEvent.submit(form!); fireEvent.submit(form!); });
     expect(vi.mocked(analyzeChange).mock.calls[0][2]?.aborted).toBe(true);
-    expect(vi.mocked(analyzeChange).mock.calls[1][2]?.aborted).toBe(false);
 
-    await act(async () => {
-      resolveFirst({ status: "asset_not_found", candidates: [], message: "Stale result." });
-      await first;
-    });
-    expect(screen.queryByText("Validated result: asset_not_found")).not.toBeInTheDocument();
-
-    await act(async () => {
-      resolveSecond({
-        status: "needs_asset_confirmation",
-        candidates: [
-          {
-            urn: "urn:one",
-            name: "orders",
-            platform: "postgres",
-            database: "northstar",
-            qualified_name: "northstar.commerce.orders",
-            exact_match: false,
-          },
-          {
-            urn: "urn:two",
-            name: "orders",
-            platform: "postgres",
-            database: "warehouse",
-            qualified_name: "warehouse.commerce.orders",
-            exact_match: false,
-          },
-        ],
-      });
-      await second;
-    });
-    expect(screen.getByText("Validated result: needs_asset_confirmation")).toBeInTheDocument();
+    await act(async () => { resolveFirst({ status: "complete", candidates: [], assessment: heroAssessment }); await first; });
+    expect(screen.queryByRole("heading", { name: "High risk" })).not.toBeInTheDocument();
+    await act(async () => { resolveSecond({ status: "asset_not_found", candidates: [], message: "No matching asset." }); await second; });
+    expect(await screen.findByRole("alert")).toHaveTextContent("No matching asset.");
   });
 
-  it("keeps validated non-complete results for the next workflow step", async () => {
-    vi.mocked(analyzeChange).mockResolvedValue({
-      status: "asset_not_found",
-      candidates: [],
-      message: "No matching asset.",
-    });
-    render(<AssessmentWorkspace />);
+  it("aborts an in-flight analysis when unmounted", () => {
+    vi.mocked(analyzeChange).mockReturnValue(new Promise(() => {}));
+    const { unmount } = render(<AssessmentWorkspace />);
 
-    fireEvent.click(screen.getByRole("button", { name: "Dangerous column rename" }));
-    fireEvent.click(screen.getByRole("button", { name: "Analyze change" }));
+    startAnalysis();
+    const signal = vi.mocked(analyzeChange).mock.calls[0][2];
+    unmount();
 
-    await waitFor(() => expect(screen.getByText("Validated result: asset_not_found")).toBeInTheDocument());
+    expect(signal?.aborted).toBe(true);
   });
 
-  it("shows an actionable error and clears the progress state", async () => {
-    vi.mocked(analyzeChange).mockRejectedValue(
-      new ApiError(422, "Only ALTER TABLE schema changes are supported.", "unsupported_migration", "Only ALTER TABLE schema changes are supported."),
-    );
-    render(<AssessmentWorkspace />);
+  it("invalidates a late completion after unmount without writing state", async () => {
+    let resolveRequest!: (value: { status: "complete"; candidates: []; assessment: typeof heroAssessment }) => void;
+    const pending = new Promise<{ status: "complete"; candidates: []; assessment: typeof heroAssessment }>((resolve) => { resolveRequest = resolve; });
+    vi.mocked(analyzeChange).mockReturnValue(pending);
+    const { unmount } = render(<AssessmentWorkspace />);
 
-    fireEvent.click(screen.getByRole("button", { name: "Dangerous column rename" }));
-    fireEvent.click(screen.getByRole("button", { name: "Analyze change" }));
+    startAnalysis();
+    stateWriteTracker.unmounted = true;
+    unmount();
+    await act(async () => { resolveRequest({ status: "complete", candidates: [], assessment: heroAssessment }); await pending; });
 
-    await waitFor(() =>
-      expect(screen.getByRole("alert")).toHaveTextContent(
-        "Analysis could not be completed. Only ALTER TABLE schema changes are supported.",
-      ),
-    );
-    expect(screen.getByText("Ready for analysis.")).toBeInTheDocument();
+    expect(stateWriteTracker.afterUnmount).toBe(0);
   });
 });

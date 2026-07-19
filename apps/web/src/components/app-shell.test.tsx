@@ -23,5 +23,6 @@ describe("AppShell", () => {
       "href",
       "#main-content",
     );
+    expect(screen.getByText("DataHub evidence")).toBeVisible();
   });
 });

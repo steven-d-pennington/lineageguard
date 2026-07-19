@@ -107,12 +107,13 @@ a {
 
 .work-surface {
   display: grid;
-  grid-template-columns: minmax(15rem, 24rem) 1fr;
+  grid-template-columns: minmax(0, 24rem) minmax(0, 1fr);
   min-height: calc(100dvh - 68px);
 }
 
 .change-control-rail,
 .evidence-surface {
+  min-width: 0;
   padding: clamp(1.25rem, 3vw, 2.5rem);
 }
 
@@ -133,6 +134,118 @@ a {
   position: relative;
   background: var(--surface);
 }
+
+.analysis-status,
+.analysis-error,
+.evidence-uncertainty {
+  position: relative;
+  z-index: 1;
+  padding: 0.75rem 0;
+}
+
+.analysis-error {
+  color: var(--fault) !important;
+}
+
+.analysis-progress,
+.assessment-result,
+.evidence-panel,
+.safety-plan,
+.asset-confirmation {
+  position: relative;
+  z-index: 1;
+  min-width: 0;
+}
+
+.analysis-progress ol {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0;
+  padding: 1rem 0;
+  margin: 0;
+  list-style-position: inside;
+  border-bottom: 1px solid var(--rule);
+  font: 0.75rem/1.4 var(--font-mono), monospace;
+}
+
+.analysis-progress li {
+  min-width: 0;
+  padding: 0.4rem 0.75rem 0.4rem 0;
+}
+
+.evidence-uncertainty {
+  color: var(--fault) !important;
+  text-transform: none !important;
+}
+
+.risk-thesis,
+.evidence-panel,
+.safety-plan,
+.asset-confirmation {
+  padding: clamp(1.25rem, 3vw, 2.5rem) 0;
+  border-bottom: 1px solid var(--rule);
+}
+
+.risk-thesis h1,
+.evidence-panel h2,
+.evidence-panel h3,
+.safety-plan h2,
+.asset-confirmation legend {
+  margin: 0;
+  font-family: var(--font-display), sans-serif;
+  font-weight: 600;
+}
+
+.risk-thesis h1 {
+  font-size: clamp(2.8rem, 9vw, 6rem);
+  line-height: 0.85;
+  text-transform: uppercase;
+}
+
+.risk-impact {
+  margin: 1rem 0 0 !important;
+  font: 1.1rem/1.35 var(--font-body), sans-serif !important;
+  letter-spacing: 0 !important;
+  text-transform: none !important;
+}
+
+.confidence,
+.critical-count,
+.evidence-panel p,
+.evidence-panel li,
+.safety-plan label,
+.asset-confirmation p,
+.asset-candidate {
+  font: 0.875rem/1.5 var(--font-body), sans-serif !important;
+  letter-spacing: 0 !important;
+  text-transform: none !important;
+}
+
+.risk-high h1,
+.risk-high .eyebrow {
+  color: var(--fault);
+}
+
+.evidence-panel h2,
+.safety-plan h2 { font-size: 2rem; }
+.evidence-panel h3 { margin: 1.5rem 0 0.5rem; font-size: 1.3rem; }
+.evidence-panel ul { padding-left: 1.2rem; }
+.evidence-panel li { margin: 0.35rem 0; }
+.evidence-panel details { margin-top: 0.5rem; }
+.evidence-panel summary { cursor: pointer; font: 0.75rem/1.4 var(--font-mono), monospace; }
+.evidence-facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; margin: 1rem 0; background: var(--rule); }
+.evidence-facts div { min-width: 0; padding: 0.75rem; background: var(--surface); }
+.evidence-facts dt { font: 0.7rem/1.2 var(--font-mono), monospace; text-transform: uppercase; }
+.evidence-facts dd { margin: 0.35rem 0 0; overflow-wrap: anywhere; }
+.rule-based { color: var(--carbon); font: 0.7rem/1.2 var(--font-mono), monospace; }
+.urn { overflow-wrap: anywhere; font-family: var(--font-mono), monospace !important; }
+
+.safety-plan fieldset,
+.asset-confirmation fieldset { min-width: 0; margin: 1rem 0 0; padding: 0; border: 0; }
+.safety-step { display: grid; grid-template-columns: minmax(0, 11rem) minmax(0, 1fr); gap: 1rem; align-items: baseline; padding: 0.7rem 0; border-top: 1px solid var(--rule); }
+.safety-step input { width: 100%; min-width: 0; border: 0; border-bottom: 1px solid var(--carbon); border-radius: 0; padding: 0.35rem 0; background: transparent; color: var(--carbon); font: 0.875rem/1.5 var(--font-body), sans-serif; }
+.asset-candidate { display: block; padding: 0.75rem 0; border-top: 1px solid var(--rule); }
+.asset-confirmation button { min-height: 2.5rem; margin-top: 1rem; border: 1px solid var(--blueprint); background: var(--blueprint); color: var(--surface); padding: 0.5rem 0.75rem; }
 
 .evidence-surface::before {
   position: absolute;
@@ -249,6 +362,12 @@ a {
     grid-template-columns: 1fr;
   }
 
+  .analysis-progress ol,
+  .evidence-facts,
+  .safety-step {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
   .change-control-rail {
     min-height: 10rem;
     border-right: 0;
@@ -261,7 +380,6 @@ a {
   *::before,
   *::after {
     scroll-behavior: auto !important;
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
+    animation: none !important;
   }
 }
