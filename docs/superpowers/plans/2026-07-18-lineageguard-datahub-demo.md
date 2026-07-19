@@ -192,6 +192,9 @@ git commit -m "feat: add DataHub MCP tool client"
 - Create: `services/api/tests/fixtures/mcp/orders_lineage_duplicate.json`
 - Create: `services/api/tests/fixtures/mcp/orders_lineage_conflict.json`
 - Create: `services/api/tests/fixtures/mcp/orders_fields.json`
+- Create: `services/api/tests/fixtures/mcp/orders_fields_add_column_missing.json`
+- Create: `services/api/tests/fixtures/mcp/orders_fields_missing_type.json`
+- Create: `services/api/tests/fixtures/mcp/orders_fields_wrong_field.json`
 - Create: `services/api/tests/fixtures/mcp/orders_history.json`
 - Create: `services/api/tests/test_mcp_gateway.py`
 - Modify: `services/api/tests/test_orchestrator.py`
@@ -204,7 +207,10 @@ git commit -m "feat: add DataHub MCP tool client"
   and `collect_evidence(urn: str, change: MigrationChange) -> EvidenceBundle` with
   the exact Phase 1 contracts. The adapter may change MCP-private request/response
   mappings after tool-schema discovery, but it may not add a fallback signature or
-  weaken the Phase 1 evidence invariants.
+  weaken the Phase 1 evidence invariants. `target_field_type` is operation-scoped:
+  ADD COLUMN legitimately returns `None` before its new field exists, CHANGE_TYPE
+  validates available current-field evidence, and rename/drop evidence is optional
+  but validated if supplied.
 
 - [ ] **Step 1: Write failing gateway tests with a recording tool caller**
 
@@ -212,9 +218,16 @@ git commit -m "feat: add DataHub MCP tool client"
 # services/api/tests/test_mcp_gateway.py
 import pytest
 
-from lineageguard_api.domain import ChangeKind, FieldTypeEvidence, MigrationChange, TableRef
+from lineageguard_api.domain import (
+    ChangeKind,
+    FieldTypeEvidence,
+    MigrationChange,
+    TableRef,
+    TypeChangeClassification,
+)
 from lineageguard_api.errors import IntegrationUnavailableError
 from lineageguard_api.mcp_gateway import McpDataHubGateway
+from lineageguard_api.scoring import score
 
 
 class RecordingTools:
@@ -225,6 +238,16 @@ class RecordingTools:
     async def call(self, name: str, arguments: dict) -> dict:
         self.calls.append((name, arguments))
         return self.responses[name]
+
+
+def change_type_orders() -> MigrationChange:
+    return MigrationChange(
+        kind=ChangeKind.CHANGE_TYPE,
+        table=TableRef(database="northstar", schema="commerce", name="orders"),
+        column="order_total",
+        new_type="numeric(8,2)",
+        source_sql="ALTER TABLE commerce.orders ALTER COLUMN order_total TYPE numeric(8,2)",
+    )
 
 
 @pytest.mark.asyncio
@@ -323,20 +346,70 @@ async def test_collect_evidence_canonicalizes_and_preserves_phase_one_provenance
 
 
 @pytest.mark.asyncio
+async def test_add_column_does_not_require_a_pre_migration_target_field() -> None:
+    change = MigrationChange(
+        kind=ChangeKind.ADD_COLUMN,
+        table=TableRef(database="northstar", schema="commerce", name="orders"),
+        column="delivery_note",
+        new_type="text",
+        nullable=True,
+        source_sql="ALTER TABLE commerce.orders ADD COLUMN delivery_note text",
+    )
+    tools = RecordingTools(recorded_add_column_without_field_payloads())
+    gateway = McpDataHubGateway(tools)
+
+    evidence = await gateway.collect_evidence("urn:commerce-orders", change)
+
+    assert evidence.target_field_type is None
+    assert "list_schema_fields" not in [name for name, _arguments in tools.calls]
+
+
+@pytest.mark.asyncio
+async def test_change_type_without_requested_field_evidence_is_unknown_not_unavailable() -> None:
+    change = change_type_orders()
+    tools = RecordingTools(recorded_missing_type_field_payloads())
+    gateway = McpDataHubGateway(tools)
+
+    evidence = await gateway.collect_evidence("urn:commerce-orders", change)
+
+    assert evidence.target_field_type is None
+    assert score(change, evidence).type_change_classification is TypeChangeClassification.UNKNOWN
+    assert (
+        "list_schema_fields",
+        {"urn": "urn:commerce-orders", "query": "order_total"},
+    ) in tools.calls
+
+
+@pytest.mark.asyncio
 async def test_collect_evidence_rejects_conflicting_duplicate_lineage() -> None:
     gateway = McpDataHubGateway(RecordingTools(recorded_conflicting_lineage_payloads()))
 
     with pytest.raises(IntegrationUnavailableError, match="Conflicting"):
+        await gateway.collect_evidence("urn:commerce-orders", change_type_orders())
+
+
+@pytest.mark.asyncio
+async def test_collect_evidence_rejects_contradictory_type_field_payload() -> None:
+    gateway = McpDataHubGateway(RecordingTools(recorded_wrong_type_field_payloads()))
+
+    with pytest.raises(IntegrationUnavailableError, match="target field type"):
         await gateway.collect_evidence("urn:commerce-orders", change_type_orders())
 ```
 
 The recorded payload suite must also cover duplicate and permuted tool results,
 database-qualified search filtering, per-asset owner/quality/hop/critical/matched-field
 provenance, target field type provenance, and unique sorted history document URNs.
+They must also prove that an ADD COLUMN whose requested field is absent from the
+pre-migration schema succeeds with `target_field_type=None`; a type change with
+missing requested-field evidence remains a deterministic `UNKNOWN` type
+classification; and contradictory supplied type data fails closed. Add an
+orchestrator regression confirming the missing-evidence type change does not
+copy `old_type` or return HTTP 503.
 The required candidate behavior is its explicit database, qualified name, exactness,
 and deterministic ordering. `recorded_duplicate_lineage_payloads`,
 `recorded_permuted_duplicate_lineage_payloads`, and
-`recorded_conflicting_lineage_payloads` are small fixture-loader helpers over the
+`recorded_conflicting_lineage_payloads`—along with the add-column, missing-type,
+and wrong-type-field loaders used above—are small fixture-loader helpers over the
 named JSON files in this task; keep the payload variation in fixtures rather than
 manufacturing it inside the adapter.
 
@@ -352,7 +425,8 @@ Expected: import failure for `mcp_gateway`.
 
 1. `search` using the table name and optional platform filter.
 2. `get_entities` for the selected target and lineage entities.
-3. `list_schema_fields` for the target field.
+3. `list_schema_fields` for the current requested field only when the change is
+   `CHANGE_TYPE`.
 4. `get_lineage` with downstream direction and three hops.
 5. `search_documents` for `LineageGuard` plus the target URN.
 
@@ -361,6 +435,7 @@ Expected: import failure for `mcp_gateway`.
 from lineageguard_api.domain import (
     AssetCandidate,
     AssetRef,
+    ChangeKind,
     EvidenceBundle,
     FieldTypeEvidence,
     MigrationChange,
@@ -395,7 +470,6 @@ class McpDataHubGateway:
         )
 
     async def collect_evidence(self, urn: str, change: MigrationChange) -> EvidenceBundle:
-        fields = await self.tools.call("list_schema_fields", {"urn": urn, "query": change.column})
         lineage = await self.tools.call("get_lineage", {"urn": urn, "direction": "downstream", "max_hops": 3})
         raw_descendants = _lineage_items(lineage)
         entity_urns = sorted({item["urn"] for item in raw_descendants})
@@ -403,11 +477,19 @@ class McpDataHubGateway:
         history = await self.tools.call("search_documents", {"query": f"LineageGuard {urn}"})
         details = _entities_by_urn(entities)
         target = _require_entity(details, urn)
+        if change.kind is ChangeKind.CHANGE_TYPE:
+            field_payload = await self.tools.call(
+                "list_schema_fields", {"urn": urn, "query": change.column}
+            )
+        elif change.kind in {ChangeKind.RENAME_COLUMN, ChangeKind.DROP_COLUMN}:
+            field_payload = _optional_schema_field_payload(target)
+        else:
+            field_payload = None
         assets = canonicalize_affected_assets(
             _asset_ref_from_mcp(item, _require_entity(details, item["urn"]), change.column)
             for item in raw_descendants
         )
-        target_field_type = _target_field_type(fields, change.column, urn)
+        target_field_type = _target_field_type(field_payload, change, urn)
         prior_assessment_urns = _related_document_urns(history, urn)
         owned = sum(bool(asset.owner_names) for asset in assets)
         quality = sum(bool(asset.quality_checks) for asset in assets)
@@ -449,11 +531,28 @@ viable candidate is `exact_match=True`; schema-only matches remain suggestions.
 `_asset_ref_from_mcp` must normalize MCP entity types to the Phase 1 strings and
 retain `owner_names`, `quality_checks` as assertion/check names, `hop`,
 `critical`, and the actual matched field. It must not infer a matched field from
-the mere existence of a column-lineage section. `_target_field_type` returns a
-`FieldTypeEvidence` only for the requested field (case-insensitive), with a
-nonblank data type and `source_urn=urn`; missing or contradictory target type
-payloads fail closed with `IntegrationUnavailableError` rather than borrowing a
-different field's type.
+the mere existence of a column-lineage section.
+
+`_target_field_type(field_payload, change, urn)` is explicitly change-kind
+scoped:
+
+- For `ADD_COLUMN`, it returns `None` without treating the absent new column in
+  the pre-migration target schema as unavailable. No schema-field lookup is
+  required for that path.
+- For `CHANGE_TYPE`, it validates supplied evidence against the requested current
+  field case-insensitively, requires a nonblank type and `source_urn=urn`, and
+  returns `FieldTypeEvidence` only when those facts agree. If the requested field
+  is absent, it returns `None`; Phase 1 scoring then classifies the type change as
+  `UNKNOWN`, and the orchestrator must not copy `old_type` or return 503 merely
+  because the evidence is absent.
+- For rename/drop operations, type evidence is optional. If an MCP entity or
+  optional schema payload supplies it, it receives the same target-URN,
+  requested-existing-field, and nonblank-type validation; otherwise it remains
+  `None`.
+
+Any contradictory supplied field/type/source payload fails closed with
+`IntegrationUnavailableError`; the adapter must never borrow a different field's
+type to make the score more specific.
 
 Raw descendants must enter `canonicalize_affected_assets` before *any* counts,
 coverage, unknowns, score inputs, or report inputs are derived. The shared helper
@@ -466,9 +565,9 @@ summary counts as parallel evidence.
 
 - [ ] **Step 4: Capture real tool schemas and lock canonical recorded payloads**
 
-Run the MCP server's `list_tools()` against the local instance, save the JSON schemas for the seven required tools under `docs/research/datahub-mcp-tool-schemas.json`, and adjust only adapter-private request/response keys to match v0.6.0. Keep all Phase 1 domain contracts and tests unchanged. Record payloads for a database-qualified target, typed target fields, per-asset owners/assertions/criticality/field lineage, duplicate and permuted descendants, conflict cases, and prior assessment documents.
+Run the MCP server's `list_tools()` against the local instance, save the JSON schemas for the seven required tools under `docs/research/datahub-mcp-tool-schemas.json`, and adjust only adapter-private request/response keys to match v0.6.0. Keep all Phase 1 domain contracts and tests unchanged. Record payloads for a database-qualified target; an ADD COLUMN whose new field is absent pre-migration; valid, missing, and contradictory CHANGE_TYPE field evidence; optional rename/drop evidence; per-asset owners/assertions/criticality/field lineage; duplicate and permuted descendants; conflict cases; and prior assessment documents.
 
-Expected: the saved file names every required tool; the adapter's recorded fixtures mirror actual tool responses with URNs anonymized only where secrets could appear. Gateway tests prove duplicate/permuted responses give identical canonical assets and aggregates; an orchestrator regression using those two MCP fixture gateways proves identical score inputs and report claims. Irreconcilable identity or matched-field duplicates produce `IntegrationUnavailableError`.
+Expected: the saved file names every required tool; the adapter's recorded fixtures mirror actual tool responses with URNs anonymized only where secrets could appear. Gateway tests prove duplicate/permuted responses give identical canonical assets and aggregates; an orchestrator regression using those two MCP fixture gateways proves identical score inputs and report claims. ADD COLUMN without a pre-existing requested field succeeds with `target_field_type=None`; missing CHANGE_TYPE evidence remains `UNKNOWN`; and contradictory field/type/source evidence, plus irreconcilable identity or matched-field duplicates, produces `IntegrationUnavailableError`.
 
 - [ ] **Step 5: Switch application construction by gateway mode**
 
@@ -482,7 +581,9 @@ Expected: all tests pass without network access. The MCP tests explicitly cover
 database-qualified matching/exactness and sorted candidates; canonical duplicate
 and permutation behavior; conflict rejection; quality, target-type, and matched
 field provenance; canonical aggregate derivation; unique sorted history document
-URNs; and the no-fixture-fallback MCP construction path.
+URNs; ADD COLUMN's `target_field_type=None` path; missing CHANGE_TYPE evidence
+as `UNKNOWN`; contradictory supplied type evidence as unavailable; and the
+no-fixture-fallback MCP construction path.
 
 ```powershell
 git add services/api docs/research/datahub-mcp-tool-schemas.json
@@ -962,10 +1063,10 @@ async def test_live_orders_graph_and_controlled_write(live_gateway: McpDataHubGa
     assert evidence.dashboard_count == 2
     assert evidence.ml_asset_count == 1
     assert evidence.field_lineage_available is True
-    assert evidence.target_field_type is not None
-    assert evidence.target_field_type.field_name.casefold() == "customer_id"
-    assert evidence.target_field_type.source_urn == candidates[0].urn
-    assert evidence.target_field_type.data_type
+    if evidence.target_field_type is not None:
+        assert evidence.target_field_type.field_name.casefold() == "customer_id"
+        assert evidence.target_field_type.source_urn == candidates[0].urn
+        assert evidence.target_field_type.data_type
     assert [asset.urn for asset in evidence.affected_assets] == sorted(
         {asset.urn for asset in evidence.affected_assets}
     )
@@ -1045,8 +1146,15 @@ git commit -m "test: automate live DataHub acceptance flow"
   the shared deterministic sorter.
 - MCP evidence retains each canonical `AssetRef`'s owner names, named quality
   checks, hop, criticality, and actual matched-field provenance. Target schema
-  evidence is a requested-field `FieldTypeEvidence` with a nonblank type and
-  the selected target URN as its source.
+  evidence is change-kind scoped: ADD COLUMN returns `target_field_type=None`
+  when the new field is absent pre-migration; CHANGE_TYPE validates requested
+  current-field evidence with a nonblank type and the selected target URN as its
+  source; rename/drop evidence is optional but receives the same validation when
+  supplied.
+- Missing CHANGE_TYPE type evidence produces the existing deterministic `UNKNOWN`
+  classification without copying `old_type` or returning 503. Contradictory
+  supplied field/type/source evidence fails closed with
+  `IntegrationUnavailableError`.
 - Raw downstream MCP results pass through `canonicalize_affected_assets` before
   evidence construction. Duplicate/permuted URNs yield the same sorted canonical
   assets, counts, score inputs, and claims; identity or matched-field conflicts
@@ -1063,9 +1171,10 @@ git commit -m "test: automate live DataHub acceptance flow"
   model, owners, named quality assertions/checks, descriptions, and downstream
   lineage.
 - Recorded MCP tests cover database-qualified matching, quality/type/field
-  provenance, duplicate/permuted canonicalization, conflict rejection, and
-  history URNs; the live test verifies the real graph retains the same public
-  evidence shape.
+  provenance, duplicate/permuted canonicalization, conflict rejection, ADD
+  COLUMN without a pre-existing field, missing/contradictory CHANGE_TYPE
+  evidence, and history URNs; the live test verifies the real graph retains the
+  same public evidence shape.
 - The hero migration produces a live assessment without fixture fallback.
 - Publication preview makes no changes.
 - Confirmed publication creates a DataHub document and risk properties.
