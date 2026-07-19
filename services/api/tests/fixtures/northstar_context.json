@@ -1,0 +1,88 @@
+{
+  "assets": [
+    {
+      "urn": "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.commerce.orders,PROD)",
+      "name": "orders",
+      "platform": "postgres",
+      "qualified_name": "northstar.commerce.orders",
+      "schema": "commerce",
+      "fields": ["order_id", "customer_id", "order_total", "created_at"]
+    },
+    {
+      "urn": "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.archive.orders,PROD)",
+      "name": "orders",
+      "platform": "postgres",
+      "qualified_name": "northstar.archive.orders",
+      "schema": "archive",
+      "fields": ["order_id", "archived_at"]
+    }
+  ],
+  "lineage": {
+    "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.commerce.orders,PROD)": [
+      {
+        "urn": "urn:li:dataset:(urn:li:dataPlatform:dbt,northstar.analytics.order_facts,PROD)",
+        "name": "order_facts",
+        "entity_type": "dataset",
+        "hop": 1,
+        "owner_names": ["Analytics Engineering"],
+        "matched_field": "customer_id",
+        "quality_checks": ["not_null_customer_id"]
+      },
+      {
+        "urn": "urn:li:dataset:(urn:li:dataPlatform:dbt,northstar.analytics.customer_orders,PROD)",
+        "name": "customer_orders",
+        "entity_type": "dataset",
+        "hop": 1,
+        "owner_names": ["Growth Analytics"],
+        "quality_checks": ["unique_order_id"]
+      },
+      {
+        "urn": "urn:li:dashboard:(looker,northstar.executive_revenue)",
+        "name": "Executive Revenue Dashboard",
+        "entity_type": "dashboard",
+        "hop": 2,
+        "owner_names": ["Finance"],
+        "critical": true,
+        "quality_checks": ["freshness_24h"]
+      },
+      {
+        "urn": "urn:li:dashboard:(looker,northstar.customer_retention)",
+        "name": "Customer Retention Dashboard",
+        "entity_type": "dashboard",
+        "hop": 2,
+        "owner_names": ["Customer Success"]
+      },
+      {
+        "urn": "urn:li:mlModel:(mlflow,northstar.churn_predictor)",
+        "name": "Churn Predictor",
+        "entity_type": "mlModel",
+        "hop": 2,
+        "owner_names": ["Machine Learning"]
+      },
+      {
+        "urn": "urn:li:dataset:(urn:li:dataPlatform:snowflake,northstar.finance.monthly_revenue,PROD)",
+        "name": "monthly_revenue",
+        "entity_type": "dataset",
+        "hop": 2,
+        "owner_names": ["Finance"],
+        "quality_checks": ["reconciliation"]
+      },
+      {
+        "urn": "urn:li:dataset:(urn:li:dataPlatform:snowflake,northstar.support.order_health,PROD)",
+        "name": "order_health",
+        "entity_type": "dataset",
+        "hop": 2
+      }
+    ],
+    "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.archive.orders,PROD)": []
+  },
+  "prior_assessments": [
+    {
+      "id": "assessment-2026-07-01",
+      "asset_urns": [
+        "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.commerce.orders,PROD)"
+      ],
+      "summary": "customer_id type change required dashboard validation"
+    }
+  ]
+}

@@ -40,6 +40,14 @@ class AssetRef(BaseModel):
     matched_field: str | None = None
 
 
+class AssetCandidate(BaseModel):
+    urn: str
+    name: str
+    platform: str
+    qualified_name: str
+    exact_match: bool
+
+
 class EvidenceBundle(BaseModel):
     target_urn: str
     target_name: str = ""
