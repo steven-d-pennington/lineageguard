@@ -57,6 +57,40 @@ def test_rejects_data_mutation_sql() -> None:
         parse_migration("DELETE FROM commerce.orders;")
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "ALTER VIEW commerce.orders RENAME COLUMN customer_id TO buyer_id;",
+        "ALTER MATERIALIZED VIEW commerce.orders RENAME COLUMN customer_id TO buyer_id;",
+    ],
+)
+def test_rejects_column_renames_on_non_table_relations(sql: str) -> None:
+    with pytest.raises(
+        UnsupportedMigrationError,
+        match=r"^Only ALTER TABLE schema changes are supported\.$",
+    ):
+        parse_migration(sql)
+
+
+def test_rejects_foreign_table_changes() -> None:
+    with pytest.raises(
+        UnsupportedMigrationError,
+        match=r"^Only ALTER TABLE schema changes are supported\.$",
+    ):
+        parse_migration("ALTER FOREIGN TABLE commerce.orders ADD COLUMN notes text;")
+
+
+def test_rejects_unsupported_command_before_counting_supported_changes() -> None:
+    with pytest.raises(
+        UnsupportedMigrationError,
+        match=r"^Unsupported ALTER TABLE operation: AT_AddConstraint$",
+    ):
+        parse_migration(
+            "ALTER TABLE commerce.orders ADD COLUMN notes text, "
+            "ADD CONSTRAINT orders_notes_check CHECK (notes IS NOT NULL);"
+        )
+
+
 def test_rejects_multiple_statements_with_a_precise_message() -> None:
     with pytest.raises(
         UnsupportedMigrationError,

@@ -7,6 +7,11 @@ from lineageguard_api.errors import UnsupportedMigrationError
 
 
 _ONE_CHANGE_ERROR = "Exactly one schema change is supported per assessment."
+_SUPPORTED_COMMANDS = {
+    AlterTableType.AT_AddColumn,
+    AlterTableType.AT_DropColumn,
+    AlterTableType.AT_AlterColumnType,
+}
 
 
 def _table(relation: ast.RangeVar) -> TableRef:
@@ -31,7 +36,10 @@ def parse_migration(sql: str) -> list[MigrationChange]:
     source_sql = sql[raw.stmt_location : raw.stmt_location + raw.stmt_len] if raw.stmt_len else sql
 
     if isinstance(node, ast.RenameStmt):
-        if node.renameType != ObjectType.OBJECT_COLUMN:
+        if (
+            node.renameType != ObjectType.OBJECT_COLUMN
+            or node.relationType != ObjectType.OBJECT_TABLE
+        ):
             raise UnsupportedMigrationError("Only ALTER TABLE schema changes are supported.")
         return [
             MigrationChange(
@@ -45,6 +53,13 @@ def parse_migration(sql: str) -> list[MigrationChange]:
 
     if not isinstance(node, ast.AlterTableStmt):
         raise UnsupportedMigrationError("Only ALTER TABLE schema changes are supported.")
+    if node.objtype != ObjectType.OBJECT_TABLE:
+        raise UnsupportedMigrationError("Only ALTER TABLE schema changes are supported.")
+    for command in node.cmds:
+        if command.subtype not in _SUPPORTED_COMMANDS:
+            raise UnsupportedMigrationError(
+                f"Unsupported ALTER TABLE operation: {command.subtype.name}"
+            )
     if len(node.cmds) != 1:
         raise UnsupportedMigrationError(_ONE_CHANGE_ERROR)
 
