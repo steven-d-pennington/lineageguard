@@ -768,10 +768,14 @@ git commit -m "feat: add Northstar Commerce demo data estate"
 - Create: `demo/datahub/seed_context.py`
 - Create: `demo/datahub/structured_properties.yml`
 - Create: `demo/datahub/test_seed_context.py`
+- Create: `services/api/tests/fixtures/mcp/northstar_hero_graph.json`
 
 **Interfaces:**
 - Consumes: running DataHub GMS, Northstar PostgreSQL, dbt artifacts.
-- Produces: source/model lineage, two dashboards, one ML model, owners, criticality tags, and descriptions visible in DataHub.
+- Produces: source/model lineage, two dashboards, one ML model, owners, criticality
+  tags, real quality assertions, and descriptions visible in DataHub. Core 1.6 with
+  MCP 0.6 cannot discover assertion names per asset, so MCP quality coverage remains
+  explicitly unknown rather than being synthesized.
 
 - [ ] **Step 1: Write a failing manifest test for exact hero assets**
 
@@ -815,9 +819,9 @@ sink:
 source:
   type: dbt
   config:
-    manifest_path: ../dbt/target/manifest.json
-    catalog_path: ../dbt/target/catalog.json
-    run_results_paths: [../dbt/target/run_results.json]
+    manifest_path: demo/dbt/target/manifest.json
+    catalog_path: demo/dbt/target/catalog.json
+    run_results_paths: [demo/dbt/target/run_results.json]
     target_platform: postgres
     env: PROD
 sink:
@@ -868,6 +872,8 @@ from dataclasses import dataclass
 from datahub.sdk import Chart, Dashboard, DataHubClient, Dataset
 from datahub.sdk.mlmodel import MLModel
 from datahub.sdk.mlmodelgroup import MLModelGroup
+from datahub.metadata.urns import DataProcessInstanceUrn
+from datahub.metadata.schema_classes import DataProcessInstanceInputClass, EdgeClass
 
 
 @dataclass(frozen=True)
@@ -892,7 +898,8 @@ def emit() -> None:
     revenue_dashboard = Dashboard(name="executive_revenue", platform="looker", description="Executive Revenue Dashboard", charts=[revenue_chart.urn], input_datasets=[revenue.urn])
     insights_dashboard = Dashboard(name="customer_insights", platform="looker", description="Customer Insights Dashboard", input_datasets=[ltv.urn])
     model_group = MLModelGroup(id="northstar-customer-models", name="Northstar Customer Models", platform="mlflow", description="Customer analytics models")
-    model = MLModel(id="customer-segmentation", name="Customer Segmentation Model", platform="mlflow", model_group=model_group.urn, input_datasets=[ltv.urn])
+    training_run = DataProcessInstanceUrn("lineageguard-customer-segmentation-training")
+    model = MLModel(id="customer-segmentation", name="Customer Segmentation Model", platform="mlflow", model_group=model_group.urn, training_jobs=[training_run])
     acceptance_target = Dataset(name="northstar.analytics.lineageguard_acceptance_target", platform="postgres", description="Isolated target for LineageGuard live MCP mutation acceptance only")
     for entity in [revenue_chart, revenue_dashboard, insights_dashboard, model_group, model, acceptance_target]:
         client.entities.upsert(entity)
@@ -901,6 +908,25 @@ def emit() -> None:
 if __name__ == "__main__":
     emit()
 ```
+
+`MLModel` in `acryl-datahub==1.6.0` has no `input_datasets` parameter. Emit the
+model-input relationship through a real training process instead:
+
+```python
+emitter.emit(
+    MetadataChangeProposalWrapper(
+        entityUrn=str(training_run),
+        aspect=DataProcessInstanceInputClass(
+            inputs=[str(ltv.urn)],
+            inputEdges=[EdgeClass(destinationUrn=str(ltv.urn))],
+        ),
+    )
+)
+```
+
+This creates the supported `customer_lifetime_value -> training run -> Customer
+Segmentation Model` path through `DataProcessInstanceConsumes` and `TrainedBy`
+relationships. The seed test must assert that deterministic training-run identity.
 
 Emit governance deterministically with metadata change proposals:
 
@@ -912,28 +938,49 @@ from datahub.metadata.schema_classes import GlobalTagsClass, OwnershipClass, Own
 def emit_governance(emitter, urn: str, owners: list[str], critical: bool) -> None:
     aspects = [OwnershipClass(owners=[OwnerClass(owner=make_user_urn(owner), type=OwnershipTypeClass.DATAOWNER) for owner in owners])]
     if critical:
-        aspects.append(GlobalTagsClass(tags=[TagAssociationClass(tag=make_tag_urn("BusinessCritical"))]))
+        aspects.append(GlobalTagsClass(tags=[TagAssociationClass(tag=make_tag_urn("Critical"))]))
     for aspect in aspects:
         emitter.emit(MetadataChangeProposalWrapper(entityUrn=urn, aspect=aspect))
 ```
 
-Apply owners to at least six of the seven affected assets and `BusinessCritical` to the Executive Revenue Dashboard. Ingest or seed named quality assertions/checks for the intended quality-covered assets so the MCP adapter can retain them as each asset's `AssetRef.quality_checks`, rather than reducing them to a global count. Seed the model's input dataset relationship as a real DataHub lineage/model-input edge (`customer_lifetime_value -> Customer Segmentation Model`), not as a custom-property hint, and add a pure seed test plus live MCP lineage assertion for that edge. Also seed a dedicated, non-hero `northstar.analytics.lineageguard_acceptance_target` dataset for live mutation acceptance; no demo business asset may be used for this test-only property write. The MCP gateway maps that tag to `AssetRef.critical=True`; the final live test asserts per-asset ownership/quality provenance, coverage, and criticality.
+Apply owners to at least six of the seven affected assets and the adapter-supported
+`Critical` tag to
+the Executive Revenue Dashboard. Seed named, real DataHub quality assertions for
+the intended assets using the proven `AssertionKeyClass` / `AssertionInfoClass`
+dataset-column pattern. Core MCP 0.6 cannot search assertions or expose a usable
+assertion display name from asset reads, and its optional quality tool is incompatible
+with Core 1.6; therefore do not populate `AssetRef.quality_checks` from invented data.
+Verify known assertion URNs with `get_entities`, retain MCP `quality_checks=[]` and
+quality coverage `0`, and keep the resulting quality unknown explicit. Seed the
+model input through the training-process path above and add a pure seed test plus
+live MCP lineage assertion for the two-hop path. Also seed a dedicated, non-hero
+`northstar.analytics.lineageguard_acceptance_target` dataset for live mutation
+acceptance; no demo business asset may be used for this test-only property write.
+The MCP gateway maps the critical tag to `AssetRef.critical=True`; the final live
+test asserts per-asset ownership and criticality while documenting the verified
+quality-provenance limitation.
 
 - [ ] **Step 4: Run ingestion and enrichment**
 
 ```powershell
-uvx --from "acryl-datahub[postgres,dbt]>=1.6,<1.7" datahub ingest -c demo/datahub/postgres.yml
-uvx --from "acryl-datahub[postgres,dbt]>=1.6,<1.7" datahub ingest -c demo/datahub/dbt.yml
-uvx --from "acryl-datahub>=1.6,<1.7" datahub properties upsert -f demo/datahub/structured_properties.yml
 $env:DATAHUB_GMS_URL='http://localhost:8080'
-uvx --from "acryl-datahub>=1.6,<1.7" python demo/datahub/seed_context.py
+uvx --from "acryl-datahub[postgres,dbt]==1.6.0" datahub ingest run -c demo/datahub/postgres.yml
+uvx --from "acryl-datahub[postgres,dbt]==1.6.0" datahub ingest run -c demo/datahub/dbt.yml
+uvx --from "acryl-datahub==1.6.0" datahub properties upsert -f demo/datahub/structured_properties.yml
+uv run --with "acryl-datahub==1.6.0" -- python demo/datahub/seed_context.py
 ```
 
 Expected: all ingestion runs report success; DataHub search returns the source tables, dbt models, two dashboards, and ML model.
 
 - [ ] **Step 5: Verify the hero graph through MCP and commit**
 
-Use `search`, `get_entities`, and downstream `get_lineage` to assert `orders`, `daily_revenue`, `customer_lifetime_value`, both dashboards, and the model are returned. Save sanitized responses under `services/api/tests/fixtures/mcp/`.
+Use MCP `search` for dataset/dashboard assets and `get_entities` with known URNs
+for the ML model and quality assertions, because MCP 0.6 search excludes those
+entity types. Use upstream `get_lineage` on dashboards to assert their chart/dataset
+edges and on the model with two hops to assert the training-run/input-dataset path.
+Use downstream lineage from `orders` to assert `daily_revenue` and
+`customer_lifetime_value`. Save sanitized responses under
+`services/api/tests/fixtures/mcp/`, including the honest assertion-search limitation.
 
 ```powershell
 git add demo services/api/tests/fixtures/mcp
@@ -1177,7 +1224,9 @@ async def test_live_orders_graph_and_controlled_write(live_gateway: McpDataHubGa
         {asset.urn for asset in evidence.affected_assets}
     )
     assert any(asset.owner_names for asset in evidence.affected_assets)
-    assert any(asset.quality_checks for asset in evidence.affected_assets)
+    assert all(not asset.quality_checks for asset in evidence.affected_assets)
+    assert evidence.quality_coverage == 0.0
+    assert any("Quality metadata is incomplete" in unknown for unknown in evidence.unknowns)
     assert evidence.prior_warning_count == len(evidence.prior_assessment_urns)
     assert evidence.prior_assessment_urns == sorted(set(evidence.prior_assessment_urns))
 
