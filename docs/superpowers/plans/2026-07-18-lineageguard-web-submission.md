@@ -498,7 +498,14 @@ The review shows each tool name in mono type, a plain-language description, a co
 
 - [ ] **Step 4: Implement DataHub-backed history**
 
-The history page displays title, risk, target asset, modified date, and DataHub document link in live mode. Fixture-mode history is labeled `Fixture simulation — not DataHub history`; it may show only locally simulated publication records. Its empty state says `No published assessments yet. Analyze a change and publish it to build this history.` Its integration-error state names DataHub and offers `Try again`.
+The current Phase 2 history contract provides only stable document URN, title, and
+modified date. The history page displays exactly those sourced fields in live mode;
+it must not infer risk, target asset, or a DataHub UI URL. If richer fields are
+required, expand and verify the backend contract before adding them to the UI.
+Fixture-mode history is labeled `Fixture simulation — not DataHub history`; it may
+show only locally simulated publication records. Its empty state says
+`No published assessments yet. Analyze a change and publish it to build this history.`
+Its integration-error state names DataHub and offers `Try again`.
 
 - [ ] **Step 5: Run tests and commit**
 
@@ -560,8 +567,8 @@ In the orchestrator, catch only `ReportGenerationError`, generate the determinis
 
 ```dotenv
 LINEAGEGUARD_REPORT_MODE=deterministic
-OPENAI_API_KEY=
-OPENAI_MODEL=gpt-5-mini
+LINEAGEGUARD_OPENAI_API_KEY=
+LINEAGEGUARD_OPENAI_MODEL=gpt-5-mini
 ```
 
 `create_app()` uses `OpenAIReportGenerator` only when mode is `openai` and the API key exists; invalid configuration fails application startup with a specific message.
@@ -650,7 +657,7 @@ import { defineConfig } from "@playwright/test";
 const mode = process.env.LINEAGEGUARD_E2E_MODE ?? "fixture";
 if (mode !== "fixture" && mode !== "live") throw new Error("LINEAGEGUARD_E2E_MODE must be fixture or live");
 const live = mode === "live";
-const requiredLive = ["DATAHUB_GMS_URL", "DATAHUB_MCP_COMMAND", "DATAHUB_MCP_PACKAGE"];
+const requiredLive = ["LINEAGEGUARD_DATAHUB_GMS_URL", "LINEAGEGUARD_DATAHUB_MCP_COMMAND", "LINEAGEGUARD_DATAHUB_MCP_PACKAGE"];
 if (live && requiredLive.some((name) => !process.env[name])) throw new Error("Live Playwright requires DataHub MCP connection variables");
 
 export default defineConfig({
@@ -666,7 +673,7 @@ export default defineConfig({
       url: "http://127.0.0.1:8000/api/health",
       reuseExistingServer: live ? false : !process.env.CI,
       env: live
-        ? { LINEAGEGUARD_GATEWAY_MODE: "mcp", DATAHUB_GMS_URL: process.env.DATAHUB_GMS_URL!, DATAHUB_GMS_TOKEN: process.env.DATAHUB_GMS_TOKEN ?? "", DATAHUB_MCP_COMMAND: process.env.DATAHUB_MCP_COMMAND!, DATAHUB_MCP_PACKAGE: process.env.DATAHUB_MCP_PACKAGE!, TOOLS_IS_MUTATION_ENABLED: "true" }
+        ? { LINEAGEGUARD_GATEWAY_MODE: "mcp", LINEAGEGUARD_DATAHUB_GMS_URL: process.env.LINEAGEGUARD_DATAHUB_GMS_URL!, LINEAGEGUARD_DATAHUB_GMS_TOKEN: process.env.LINEAGEGUARD_DATAHUB_GMS_TOKEN ?? "", LINEAGEGUARD_DATAHUB_MCP_COMMAND: process.env.LINEAGEGUARD_DATAHUB_MCP_COMMAND!, LINEAGEGUARD_DATAHUB_MCP_PACKAGE: process.env.LINEAGEGUARD_DATAHUB_MCP_PACKAGE!, LINEAGEGUARD_DATAHUB_MCP_PARENT_TITLE: process.env.LINEAGEGUARD_DATAHUB_MCP_PARENT_TITLE ?? "LineageGuard Assessments" }
         : { LINEAGEGUARD_GATEWAY_MODE: "fixture", LINEAGEGUARD_FIXTURE_PATH: "tests/fixtures/northstar_context.json" },
     },
     {
@@ -726,9 +733,11 @@ After the Phase 2 live gate has loaded Northstar, run the separate live project;
 ```powershell
 Set-Location apps/web
 $env:LINEAGEGUARD_E2E_MODE='live'
-$env:DATAHUB_GMS_URL='http://localhost:8080'
-$env:DATAHUB_MCP_COMMAND='uvx'
-$env:DATAHUB_MCP_PACKAGE='mcp-server-datahub@0.6.0'
+$env:LINEAGEGUARD_GATEWAY_MODE='mcp'
+$env:LINEAGEGUARD_DATAHUB_GMS_URL='http://localhost:8080'
+$env:LINEAGEGUARD_DATAHUB_MCP_COMMAND='uvx'
+$env:LINEAGEGUARD_DATAHUB_MCP_PACKAGE='mcp-server-datahub@0.6.0'
+$env:LINEAGEGUARD_DATAHUB_MCP_PARENT_TITLE='LineageGuard Assessments'
 npx playwright test --project=live
 ```
 
