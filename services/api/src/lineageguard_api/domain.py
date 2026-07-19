@@ -1,6 +1,7 @@
 from enum import StrEnum
+from typing import Self
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class ChangeKind(StrEnum):
@@ -33,7 +34,7 @@ class AssetRef(BaseModel):
     urn: str
     name: str
     entity_type: str
-    hop: int = 0
+    hop: int = Field(default=0, ge=0)
     owner_names: list[str] = Field(default_factory=list)
     critical: bool = False
     matched_field: str | None = None
@@ -43,21 +44,28 @@ class EvidenceBundle(BaseModel):
     target_urn: str
     target_name: str = ""
     affected_assets: list[AssetRef] = Field(default_factory=list)
-    downstream_count: int
-    dashboard_count: int
-    ml_asset_count: int
-    critical_count: int
+    downstream_count: int = Field(ge=0)
+    dashboard_count: int = Field(ge=0)
+    ml_asset_count: int = Field(ge=0)
+    critical_count: int = Field(ge=0)
     owner_coverage: float = Field(ge=0, le=1)
     quality_coverage: float = Field(ge=0, le=1)
     field_lineage_available: bool
-    prior_warning_count: int = 0
+    prior_warning_count: int = Field(default=0, ge=0)
     unknowns: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def critical_count_matches_affected_assets(self) -> Self:
+        critical_asset_count = sum(asset.critical for asset in self.affected_assets)
+        if self.critical_count != critical_asset_count:
+            raise ValueError("critical_count must match the number of critical affected_assets")
+        return self
 
 
 class ScoreFactor(BaseModel):
     code: str
     label: str
-    points: int
+    points: int = Field(ge=0)
     evidence_urns: list[str] = Field(default_factory=list)
 
 

@@ -49,11 +49,13 @@ def score(change: MigrationChange, evidence: EvidenceBundle) -> ScoreCard:
             )
         )
     if evidence.critical_count:
+        critical_asset_urns = [asset.urn for asset in evidence.affected_assets if asset.critical]
         factors.append(
             ScoreFactor(
                 code="critical_assets",
                 label="Business-critical assets affected",
                 points=min(MAX_CRITICALITY, evidence.critical_count * 5),
+                evidence_urns=critical_asset_urns,
             )
         )
     governance_gap = min(
