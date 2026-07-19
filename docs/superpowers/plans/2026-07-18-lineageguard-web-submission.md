@@ -78,8 +78,10 @@ apps/web/
     setup.ts
     fixtures.ts                         Stable API responses derived from backend fixture
   tests/
-    workflow.spec.ts                    Main Playwright golden path
-    failures.spec.ts                    Ambiguity, unsupported SQL, MCP failure
+    workflow.fixture.spec.ts            Self-starting fixture golden path
+    workflow.live.spec.ts               MCP-backed live Northstar golden path
+    failures.fixture.spec.ts            Fixture ambiguity, unsupported SQL, missing-lineage, and partial-write paths
+    failures.live.spec.ts               MCP-unavailable path with no fixture evidence
 services/api/
   src/lineageguard_api/openai_report_generator.py
   tests/test_openai_report_generator.py
@@ -579,8 +581,10 @@ git commit -m "feat: generate grounded migration guidance"
 
 **Files:**
 - Create: `apps/web/playwright.config.ts`
-- Create: `apps/web/tests/workflow.spec.ts`
-- Create: `apps/web/tests/failures.spec.ts`
+- Create: `apps/web/tests/workflow.fixture.spec.ts`
+- Create: `apps/web/tests/workflow.live.spec.ts`
+- Create: `apps/web/tests/failures.fixture.spec.ts`
+- Create: `apps/web/tests/failures.live.spec.ts`
 - Create: `README.md`
 - Create: `LICENSE`
 - Create: `docs/submission/demo-script.md`
@@ -595,10 +599,10 @@ git commit -m "feat: generate grounded migration guidance"
 - [ ] **Step 1: Write the main browser test before final wiring**
 
 ```ts
-// apps/web/tests/workflow.spec.ts
+// apps/web/tests/workflow.fixture.spec.ts
 import { expect, test } from "@playwright/test";
 
-test("analyzes, explains, previews, and publishes the hero migration", async ({ page }) => {
+test("fixture path analyzes, previews, and records a simulated publication", async ({ page }) => {
   await page.goto("/");
   await page.getByRole("button", { name: "Dangerous column rename" }).click();
   await page.getByRole("button", { name: "Analyze change" }).click();
@@ -612,40 +616,71 @@ test("analyzes, explains, previews, and publishes the hero migration", async ({ 
 });
 ```
 
-- [ ] **Step 2: Add failure-story browser tests**
+```ts
+// apps/web/tests/workflow.live.spec.ts
+import { expect, test } from "@playwright/test";
 
-Test ambiguous asset selection, unsupported SQL, missing lineage confidence, MCP unavailability without fixture data, and partial publication. Each test asserts the user is told what happened and the next valid action.
+test("live MCP path analyzes, previews, and publishes the hero migration to DataHub", async ({ page }) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Dangerous column rename" }).click();
+  await page.getByRole("button", { name: "Analyze change" }).click();
+  await expect(page.getByRole("heading", { name: /high risk/i })).toBeVisible();
+  await expect(page.getByText("Executive Revenue Dashboard")).toBeVisible();
+  await page.getByRole("button", { name: "Review publication" }).click();
+  await page.getByRole("checkbox", { name: /I reviewed these DataHub changes/i }).check();
+  await page.getByRole("button", { name: "Publish assessment" }).click();
+  await expect(page.getByText("Published to DataHub")).toBeVisible();
+  await expect(page.getByText(/fixture mode|no DataHub write occurred/i)).not.toBeVisible();
+});
+```
+
+The fixture test asserts simulation text only; the live test asserts the non-simulated DataHub publication text only. Do not share the publication assertion between them.
+
+- [ ] **Step 2: Add mode-specific failure-story browser tests**
+
+`failures.fixture.spec.ts` tests ambiguous asset selection, unsupported SQL, missing-lineage confidence, and partial simulated publication. `failures.live.spec.ts` tests MCP unavailability without fixture evidence. Each test asserts the user is told what happened and the next valid action; neither test file may contain assertions intended for the other project.
 
 - [ ] **Step 3: Add self-contained Playwright startup and the safe local startup script**
 
-Create `apps/web/playwright.config.ts` before running browser tests. It must set `use.baseURL` to `http://127.0.0.1:3000` and define both automatic servers so `npx playwright test` works from `apps/web` without manually starting services:
+Create `apps/web/playwright.config.ts` before running browser tests. The default `LINEAGEGUARD_E2E_MODE=fixture` path must be self-starting and run only the fixture project. `LINEAGEGUARD_E2E_MODE=live` selects only the live project, starts the API with MCP mode, and requires the live DataHub connection variables. Both paths set `use.baseURL` to `http://127.0.0.1:3000` and start the API and web server automatically; live mode always uses `reuseExistingServer: false` so it cannot accidentally reuse a fixture server already listening on either port.
 
 ```ts
 import { defineConfig } from "@playwright/test";
 
+const mode = process.env.LINEAGEGUARD_E2E_MODE ?? "fixture";
+if (mode !== "fixture" && mode !== "live") throw new Error("LINEAGEGUARD_E2E_MODE must be fixture or live");
+const live = mode === "live";
+const requiredLive = ["DATAHUB_GMS_URL", "DATAHUB_MCP_COMMAND", "DATAHUB_MCP_PACKAGE"];
+if (live && requiredLive.some((name) => !process.env[name])) throw new Error("Live Playwright requires DataHub MCP connection variables");
+
 export default defineConfig({
   testDir: "./tests",
   use: { baseURL: "http://127.0.0.1:3000" },
+  projects: live
+    ? [{ name: "live", testMatch: "**/*.live.spec.ts" }]
+    : [{ name: "fixture", testMatch: "**/*.fixture.spec.ts" }],
   webServer: [
     {
       command: "uv run uvicorn lineageguard_api.app:app --host 127.0.0.1 --port 8000",
       cwd: "../../services/api",
       url: "http://127.0.0.1:8000/api/health",
-      reuseExistingServer: !process.env.CI,
-      env: { LINEAGEGUARD_GATEWAY_MODE: "fixture", LINEAGEGUARD_FIXTURE_PATH: "tests/fixtures/northstar_context.json" },
+      reuseExistingServer: live ? false : !process.env.CI,
+      env: live
+        ? { LINEAGEGUARD_GATEWAY_MODE: "mcp", DATAHUB_GMS_URL: process.env.DATAHUB_GMS_URL!, DATAHUB_GMS_TOKEN: process.env.DATAHUB_GMS_TOKEN ?? "", DATAHUB_MCP_COMMAND: process.env.DATAHUB_MCP_COMMAND!, DATAHUB_MCP_PACKAGE: process.env.DATAHUB_MCP_PACKAGE!, TOOLS_IS_MUTATION_ENABLED: "true" }
+        : { LINEAGEGUARD_GATEWAY_MODE: "fixture", LINEAGEGUARD_FIXTURE_PATH: "tests/fixtures/northstar_context.json" },
     },
     {
       command: "npm run dev -- --hostname 127.0.0.1 --port 3000",
       cwd: ".",
       url: "http://127.0.0.1:3000",
-      reuseExistingServer: !process.env.CI,
+      reuseExistingServer: live ? false : !process.env.CI,
       env: { NEXT_PUBLIC_API_BASE_URL: "http://127.0.0.1:8000" },
     },
   ],
 });
 ```
 
-The fixture API path must use the Phase 2 `FixturePublicationTools` simulator. Browser tests must assert the explicit fixture-mode label and must never fabricate or assert live DataHub evidence.
+The fixture API path must use the Phase 2 `FixturePublicationTools` simulator. Fixture browser tests must assert the explicit fixture-mode label and never fabricate or assert live DataHub evidence. Live mode uses only MCP configuration and cannot start unless all live connection variables are supplied; it must assert `Published to DataHub` and confirm the resulting document in DataHub.
 
 `start-lineageguard.ps1` validates ports, starts the API and web development servers in hidden background processes, waits for both health endpoints, and prints `http://127.0.0.1:3000`. It must not start or modify DataHub; the caller chooses fixture or MCP mode before running it.
 
@@ -678,14 +713,26 @@ npm run test -- --run
 npm run lint
 npm run build
 npx playwright install chromium
-npx playwright test
+$env:LINEAGEGUARD_E2E_MODE='fixture'
+npx playwright test --project=fixture
 ```
 
-Expected: all unit, integration-fixture, build, and browser checks pass. `npx playwright test` is self-contained through `playwright.config.ts`; no manually launched API or web server is a prerequisite.
+Expected: all unit, integration-fixture, build, and fixture-browser checks pass. The fixture command is self-contained through `playwright.config.ts`; no manually launched API, web server, or DataHub instance is a prerequisite.
 
 - [ ] **Step 6: Run the live DataHub story and capture evidence**
 
-Switch explicitly to `LINEAGEGUARD_GATEWAY_MODE=mcp`, run the hero browser test against the live Northstar instance, confirm the resulting document in DataHub, and save final screenshots of migration entry, risk result, blast radius, publication preview, and DataHub document under `docs/submission/screenshots/`.
+After the Phase 2 live gate has loaded Northstar, run the separate live project; do not reuse a fixture server or test project:
+
+```powershell
+Set-Location apps/web
+$env:LINEAGEGUARD_E2E_MODE='live'
+$env:DATAHUB_GMS_URL='http://localhost:8080'
+$env:DATAHUB_MCP_COMMAND='uvx'
+$env:DATAHUB_MCP_PACKAGE='mcp-server-datahub@0.6.0'
+npx playwright test --project=live
+```
+
+The live project starts its own MCP-mode API and web server with server reuse disabled, asserts the non-simulated `Published to DataHub` outcome, confirms the resulting document in DataHub, and saves final screenshots of migration entry, risk result, blast radius, publication preview, and DataHub document under `docs/submission/screenshots/`.
 
 - [ ] **Step 7: Commit the submission-ready deliverable**
 
@@ -703,6 +750,6 @@ git commit -m "docs: prepare LineageGuard hackathon submission"
 - Publication requires review and explicit confirmation.
 - Partial write failures are truthful.
 - The complete experience works at 360 px and with keyboard-only navigation and reduced motion.
-- API tests, UI tests, production builds, Playwright fixture tests, and the live DataHub hero test pass.
+- API tests, UI tests, production builds, the self-starting Playwright fixture project, and the separately started MCP-backed Playwright live project pass.
 - Documentation and demo materials satisfy the public Apache-2.0 submission requirements.
 - Any public deployment remains a separate user-authorized action.
