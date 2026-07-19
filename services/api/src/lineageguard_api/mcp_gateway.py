@@ -169,7 +169,7 @@ def _lineage_items(payload: Mapping[str, object]) -> list[Mapping[str, object]]:
     return _required_object_list(payload, "lineage", "lineage", "entities", "results")
 
 
-def _object_list(payload: Mapping[str, object], *keys: str) -> list[Mapping[str, object]]:
+def _optional_object_list(payload: Mapping[str, object], *keys: str) -> list[Mapping[str, object]]:
     for key in keys:
         value = payload.get(key)
         if isinstance(value, list):
@@ -338,8 +338,23 @@ def _target_field_type(
 
 
 def _optional_schema_field_payload(entity: Mapping[str, object]) -> Mapping[str, object] | None:
-    fields = _object_list(entity, "fields", "schemaFields")
-    return {"fields": fields} if fields else None
+    supplied = False
+    fields: list[Mapping[str, object]] = []
+    for key in ("fields", "schemaFields"):
+        if key not in entity:
+            continue
+        supplied = True
+        value = entity[key]
+        if isinstance(value, list) and all(isinstance(item, Mapping) for item in value):
+            fields.extend(value)
+            continue
+        if isinstance(value, Mapping) and all(isinstance(item, Mapping) for item in value.values()):
+            fields.extend(value.values())
+            continue
+        raise IntegrationUnavailableError("DataHub MCP optional schema fields container is invalid.")
+    if not supplied or not fields:
+        return None
+    return {"fields": fields}
 
 
 def _related_document_urns(
@@ -350,7 +365,7 @@ def _related_document_urns(
     related_to_target = {
         urn
         for document in (
-            _object_list(target_related_documents, "documents")
+            _optional_object_list(target_related_documents, "documents")
             if isinstance(target_related_documents, Mapping)
             else []
         )

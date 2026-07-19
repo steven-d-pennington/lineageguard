@@ -329,3 +329,47 @@ async def test_duplicate_requested_field_type_conflicts_fail_closed_independent_
         await McpDataHubGateway(RecordingTools(responses)).collect_evidence(
             TARGET_URN, change_type_orders()
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", [ChangeKind.RENAME_COLUMN, ChangeKind.DROP_COLUMN])
+@pytest.mark.parametrize("fields", ["not-a-list", ["not-an-object"]])
+async def test_rename_and_drop_reject_malformed_optional_schema_field_evidence(
+    kind: ChangeKind, fields: object
+) -> None:
+    change = MigrationChange(
+        kind=kind,
+        table=TableRef(database="northstar", schema="commerce", name="orders"),
+        column="order_total",
+        new_column="renamed_total" if kind is ChangeKind.RENAME_COLUMN else None,
+        source_sql="ALTER TABLE commerce.orders RENAME COLUMN order_total TO renamed_total",
+    )
+    responses = recorded_payloads(lineage="orders_lineage.json")
+    responses["get_entities"] = payload("orders_entity.json")
+    responses["get_entities"]["entities"][0]["fields"] = fields
+
+    with pytest.raises(IntegrationUnavailableError, match="optional schema fields container"):
+        await McpDataHubGateway(RecordingTools(responses)).collect_evidence(TARGET_URN, change)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", [ChangeKind.RENAME_COLUMN, ChangeKind.DROP_COLUMN])
+@pytest.mark.parametrize("field_container", [None, []])
+async def test_rename_and_drop_accept_absent_or_empty_optional_schema_field_evidence(
+    kind: ChangeKind, field_container: list[object] | None
+) -> None:
+    change = MigrationChange(
+        kind=kind,
+        table=TableRef(database="northstar", schema="commerce", name="orders"),
+        column="order_total",
+        new_column="renamed_total" if kind is ChangeKind.RENAME_COLUMN else None,
+        source_sql="ALTER TABLE commerce.orders RENAME COLUMN order_total TO renamed_total",
+    )
+    responses = recorded_payloads(lineage="orders_lineage.json")
+    responses["get_entities"] = payload("orders_entity.json")
+    if field_container is not None:
+        responses["get_entities"]["entities"][0]["fields"] = field_container
+
+    evidence = await McpDataHubGateway(RecordingTools(responses)).collect_evidence(TARGET_URN, change)
+
+    assert evidence.target_field_type is None
