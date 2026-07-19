@@ -155,7 +155,59 @@ async def test_search_decodes_urn_only_core_v160_acceptance_target_from_fetched_
     assert [(candidate.name, candidate.database, candidate.qualified_name) for candidate in candidates] == [
         ("lineageguard_acceptance_target", "northstar", "northstar.analytics.lineageguard_acceptance_target")
     ]
+    assert candidates[0].platform == "postgres"
     assert candidates[0].exact_match is True
+
+
+@pytest.mark.asyncio
+async def test_search_accepts_case_insensitive_inline_platform_that_matches_fetched_entity() -> None:
+    gateway = McpDataHubGateway(
+        RecordingTools(
+            {
+                "search": {
+                    "searchResults": [{"entity": {"urn": ACCEPTANCE_TARGET_URN, "platform": "POSTGRES"}}]
+                },
+                "get_entities": {
+                    "entities": [
+                        {
+                            "urn": ACCEPTANCE_TARGET_URN,
+                            "name": "northstar.analytics.lineageguard_acceptance_target",
+                            "platform": {"name": "postgres"},
+                        }
+                    ]
+                },
+            }
+        )
+    )
+
+    candidates = await gateway.search_assets(TableRef(name="lineageguard_acceptance_target"))
+
+    assert candidates[0].platform == "postgres"
+
+
+@pytest.mark.asyncio
+async def test_search_rejects_inline_platform_that_contradicts_fetched_entity() -> None:
+    gateway = McpDataHubGateway(
+        RecordingTools(
+            {
+                "search": {
+                    "searchResults": [{"entity": {"urn": ACCEPTANCE_TARGET_URN, "platform": "mysql"}}]
+                },
+                "get_entities": {
+                    "entities": [
+                        {
+                            "urn": ACCEPTANCE_TARGET_URN,
+                            "name": "northstar.analytics.lineageguard_acceptance_target",
+                            "platform": {"name": "postgres"},
+                        }
+                    ]
+                },
+            }
+        )
+    )
+
+    with pytest.raises(IntegrationUnavailableError, match="platform identity"):
+        await gateway.search_assets(TableRef(name="lineageguard_acceptance_target"))
 
 
 @pytest.mark.asyncio

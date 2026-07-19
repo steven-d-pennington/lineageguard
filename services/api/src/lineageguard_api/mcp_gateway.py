@@ -246,17 +246,15 @@ def _candidate_from_search_result(
     item: Mapping[str, object], entity: Mapping[str, object]
 ) -> AssetCandidate:
     urn = _required_text(item, "urn", "search result")
-    platform_value = item.get("platform")
-    entity_platform = entity.get("platform")
-    platform = (
-        _text(item, "platform")
-        or (_text(platform_value, "name") if isinstance(platform_value, Mapping) else None)
-        or (_text(entity_platform, "name") if isinstance(entity_platform, Mapping) else None)
-        or _platform_from_urn(urn)
-    )
+    platform = _entity_platform_name(entity) or _platform_from_urn(urn)
     qualified_name = _database_qualified_entity_name(entity)
     if qualified_name is None or platform is None:
         raise IntegrationUnavailableError("DataHub MCP search candidate identity is incomplete.")
+    summary_platform = _entity_platform_name(item)
+    if summary_platform is not None and summary_platform.casefold() != platform.casefold():
+        raise IntegrationUnavailableError(
+            f"Conflicting search candidate platform identity for fetched entity {urn}."
+        )
     qualified_parts = qualified_name.split(".")
     name = qualified_parts[-1]
     database = qualified_parts[0]
@@ -273,6 +271,13 @@ def _candidate_from_search_result(
         qualified_name=qualified_name,
         exact_match=False,
     )
+
+
+def _entity_platform_name(item: Mapping[str, object]) -> str | None:
+    platform = item.get("platform")
+    if isinstance(platform, Mapping):
+        return _text(platform, "name")
+    return _text(item, "platform")
 
 
 def _database_qualified_entity_name(entity: Mapping[str, object]) -> str | None:
