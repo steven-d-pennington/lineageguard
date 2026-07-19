@@ -213,7 +213,9 @@ function PublicationOutcome({ result, headingRef }: { result: PublishResult; hea
   const failed = result.results.filter((item) => !item.success && !item.skipped);
   const skipped = result.results.filter((item) => item.skipped);
   const heading = result.simulation
-    ? "Publication recorded in fixture mode"
+    ? result.status === "partial"
+      ? "Fixture publication partially simulated"
+      : "Publication recorded in fixture mode"
     : result.status === "complete"
       ? "Published to DataHub"
       : result.status === "partial" ? "Publication partially completed" : "Publication failed";

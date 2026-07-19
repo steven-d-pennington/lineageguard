@@ -44,3 +44,7 @@ demo/dbt/logs/
 .mypy_cache/
 .coverage
 htmlcov/
+
+# Local browser-test artifacts; curated submission screenshots live under docs/submission.
+apps/web/test-results/
+apps/web/playwright-report/

@@ -122,7 +122,7 @@ describe("AssessmentWorkspace", () => {
     fireEvent.click(await screen.findByRole("checkbox", { name: /I reviewed these DataHub changes/i }));
     fireEvent.click(screen.getByRole("button", { name: "Publish assessment" }));
 
-    expect(await screen.findByRole("heading", { name: "Publication recorded in fixture mode" })).toBeVisible();
+    expect(await screen.findByRole("heading", { name: "Fixture publication partially simulated" })).toBeVisible();
     expect(screen.getByText("No DataHub write occurred.")).toBeVisible();
     expect(screen.getByRole("heading", { name: "Successful tools" })).toBeVisible();
     expect(screen.getByRole("heading", { name: "Failed tools" })).toBeVisible();
