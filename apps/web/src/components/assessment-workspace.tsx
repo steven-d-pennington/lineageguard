@@ -6,6 +6,7 @@ import { analyzeChange, ApiError } from "@/lib/api";
 import type { Assessment, AnalyzeResult } from "@/lib/contracts";
 
 import { AnalysisProgress } from "./analysis-progress";
+import { BlastRadius } from "./blast-radius";
 import { EvidencePanel } from "./evidence-panel";
 import { MigrationEditor } from "./migration-editor";
 import { RiskHeader } from "./risk-header";
@@ -114,6 +115,7 @@ export function AssessmentWorkspace() {
           <div className="assessment-result">
             <AnalysisProgress state="complete" assessment={complete.assessment} />
             <RiskHeader assessment={complete.assessment} />
+            <BlastRadius targetName={complete.assessment.evidence.target_name} assets={complete.assessment.evidence.affected_assets} />
             <EvidencePanel assessment={complete.assessment} />
             <SafetyPlan value={complete.edits} onChange={(edits) => setState((current) => current.kind === "complete" ? { ...current, edits } : current)} />
           </div>
