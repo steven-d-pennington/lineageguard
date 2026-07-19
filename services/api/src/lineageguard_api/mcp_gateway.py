@@ -76,7 +76,10 @@ class McpDataHubGateway:
 
         history: Mapping[str, object] = {"documents": []}
         if self.tools.has_tool("search_documents"):
-            history = await self._call("search_documents", {"query": f"LineageGuard {urn}"})
+            history = await self._call(
+                "search_documents",
+                {"query": f"LineageGuard {_database_qualified_identity(target)}"},
+            )
 
         if change.kind is ChangeKind.CHANGE_TYPE:
             field_payload: Mapping[str, object] | None = await self._call(
@@ -462,6 +465,21 @@ def _entity_name(entity: Mapping[str, object]) -> str:
     if name is None:
         raise IntegrationUnavailableError("DataHub MCP entity is missing a stable name.")
     return name
+
+
+def _database_qualified_identity(entity: Mapping[str, object]) -> str:
+    schema_metadata = entity.get("schemaMetadata")
+    candidates = (
+        _text(schema_metadata, "name") if isinstance(schema_metadata, Mapping) else None,
+        _text(entity, "qualifiedName", "qualified_name"),
+        _text(entity, "name"),
+    )
+    for candidate in candidates:
+        if candidate is not None and len(candidate.split(".")) >= 3:
+            return candidate
+    raise IntegrationUnavailableError(
+        "DataHub MCP target is missing a database-qualified identity for history search."
+    )
 
 
 def _entity_type_from_urn(urn: str) -> str:

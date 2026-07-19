@@ -36,9 +36,23 @@
     "northstarPayloadGrounding": {
       "capturedAgainst": "DataHub Core 1.6.0 with mcp-server-datahub@0.6.0 and acryl-datahub==1.6.0",
       "trackedFixture": "services/api/tests/fixtures/mcp/northstar_live_mcp.json",
+      "adapterContractRecapture": {
+        "capturedAt": "2026-07-19T06:09:12.767080+00:00",
+        "baseHead": "7b5555c9448b6d9147f8803bc7e1d762b17e6c54",
+        "source": ".superpowers/sdd/live-mcp-capture/adapter-contract",
+        "exactSequence": [
+          "search",
+          "get_entities search dataset batch",
+          "get_lineage",
+          "get_entities target plus descendant batch",
+          "search_documents",
+          "list_schema_fields"
+        ],
+        "historyQueryRationale": "The captured full-URN search returned zero documents, while the earlier captured LineageGuard northstar.commerce.orders search returned the target-related assessment. The gateway therefore queries the target schemaMetadata database-qualified identity and still accepts only documents related to the target URN."
+      },
       "realEvidence": [
         "searchResults entity URN/display name",
-        "get_entities result schemaMetadata.name, ownership, Critical tag, and relatedDocuments",
+        "separate search-resolution and lineage-resolution get_entities result batches with schemaMetadata.name, ownership, Critical tag, and relatedDocuments",
         "list_schema_fields fields nativeDataType",
         "downstreams.searchResults degree and lineageColumns",
         "search_documents searchResults document wrapper"

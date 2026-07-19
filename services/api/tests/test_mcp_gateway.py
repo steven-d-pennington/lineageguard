@@ -1,4 +1,5 @@
 import json
+from collections import defaultdict
 from pathlib import Path
 
 import pytest
@@ -20,17 +21,35 @@ TARGET_URN = "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.commerce.or
 
 
 class RecordingTools:
-    def __init__(self, responses: dict[str, dict], available_tools: set[str] | None = None) -> None:
-        self.responses = responses
-        self.available_tools = available_tools or set(responses)
+    def __init__(
+        self, responses: dict[str, dict | list[dict]], available_tools: set[str] | None = None
+    ) -> None:
+        self.responses = {
+            name: response if isinstance(response, list) else [response]
+            for name, response in responses.items()
+        }
+        self._repeatable_responses = {
+            name for name, response in responses.items() if not isinstance(response, list)
+        }
+        self.available_tools = available_tools or set(self.responses)
         self.calls: list[tuple[str, dict]] = []
+        self._response_indexes: defaultdict[str, int] = defaultdict(int)
 
     def has_tool(self, name: str) -> bool:
         return name in self.available_tools
 
     async def call(self, name: str, arguments: dict) -> dict:
         self.calls.append((name, arguments))
-        return self.responses[name]
+        index = self._response_indexes[name]
+        responses = self.responses[name]
+        if index >= len(responses):
+            if name not in self._repeatable_responses:
+                raise AssertionError(f"No recorded {name} response remains for call {index + 1}.")
+            index = len(responses) - 1
+        self._response_indexes[name] += 1
+        response = responses[index]
+        structured_content = response.get("structuredContent")
+        return structured_content if isinstance(structured_content, dict) else response
 
 
 def payload(name: str) -> dict:
@@ -151,7 +170,10 @@ async def test_collect_evidence_canonicalizes_and_preserves_phase_one_provenance
     assert evidence.prior_assessment_urns == ["urn:li:document:lineageguard-assessment-1"]
     assert ("get_lineage", {"urn": TARGET_URN, "upstream": False, "max_hops": 3, "column": "order_total"}) in gateway.tools.calls
     assert ("get_entities", {"urns": [TARGET_URN, *sorted(asset.urn for asset in evidence.affected_assets)]}) in gateway.tools.calls
-    assert ("search_documents", {"query": f"LineageGuard {TARGET_URN}"}) in gateway.tools.calls
+    assert (
+        "search_documents",
+        {"query": "LineageGuard northstar.commerce.orders"},
+    ) in gateway.tools.calls
 
 
 @pytest.mark.asyncio
@@ -272,8 +294,35 @@ async def test_live_core_v160_mcp_v060_payloads_preserve_real_northstar_evidence
     assert evidence.prior_assessment_urns == [
         "urn:li:document:shared-f6098f0e-ba26-408b-bb0c-2163cfddf0a8"
     ]
-    assert ("get_lineage", live["calls"]["get_lineage"]) in tools.calls
-    assert ("list_schema_fields", live["calls"]["list_schema_fields"]) in tools.calls
+    assert tools.calls == [(call["tool"], call["arguments"]) for call in live["calls"]]
+    assert live["full_urn_history_miss"] == {
+        "arguments": {"query": f"LineageGuard {TARGET_URN}"},
+        "response": {
+            "structuredContent": {
+                "start": 0,
+                "count": 10,
+                "total": 0,
+                "facets": [
+                    {
+                        "field": "_entityType",
+                        "displayName": "Type",
+                        "aggregations": [{"value": "DOCUMENT", "count": 0}],
+                    },
+                    {
+                        "field": "removed",
+                        "displayName": "removed",
+                        "aggregations": [{"value": "true", "count": 0}],
+                    },
+                    {
+                        "field": "entity",
+                        "displayName": "Type",
+                        "aggregations": [{"value": "DOCUMENT", "count": 0}],
+                    },
+                ],
+            }
+        },
+    }
+    assert live["responses"]["search_documents"][0]["structuredContent"]["total"] == 1
 
 
 @pytest.mark.asyncio
