@@ -526,7 +526,12 @@ git commit -m "feat: visualize DataHub blast radius"
 - Create: `apps/web/src/components/publication-review.test.tsx`
 - Create: `apps/web/src/components/assessment-history.tsx`
 - Create: `apps/web/src/app/history/page.tsx`
+- Modify: `apps/web/src/components/assessment-workspace.tsx`
 - Modify: `apps/web/src/app/page.tsx`
+- Modify: `services/api/src/lineageguard_api/assessment_repository.py`
+- Modify: `services/api/src/lineageguard_api/routes/assessments.py`
+- Modify: `services/api/tests/test_assessment_repository.py`
+- Modify: `services/api/tests/test_assessment_routes.py`
 
 **Interfaces:**
 - Consumes: Phase 2 preview/publish/history API endpoints.
@@ -543,42 +548,53 @@ import { PublicationReview } from "./publication-review";
 
 it("does not publish until the user confirms the exact mutations", () => {
   const publish = vi.fn();
-  render(<PublicationReview plan={{ items: [{ tool: "save_document", description: "Save the approved assessment", arguments: {} }] }} onPublish={publish} />);
+  render(<PublicationReview preview={publicationPreview} onPublish={publish} />);
   fireEvent.click(screen.getByRole("button", { name: "Publish assessment" }));
   expect(publish).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("checkbox", { name: /I reviewed these DataHub changes/i }));
   fireEvent.click(screen.getByRole("button", { name: "Publish assessment" }));
-  expect(publish).toHaveBeenCalledOnce();
+  expect(publish).toHaveBeenCalledWith(publicationPreview.digest);
 });
 ```
 
 - [ ] **Step 2: Add validated preview-revision, publication, and history clients**
 
-Extend Zod contracts with mutation plans/results, `PublicationPreview.digest`, an explicit `simulation` flag, and history summaries. Add `createPublicationPreview(id, narrativeEdits)`, `publishAssessment(id, previewDigest)`, and `getHistory(assetUrn?)`. The publish client sends `confirmed: true` but never submits editable narrative fields; all methods reject malformed API data.
+Extend Zod contracts with mutation plans/results, `PublicationPreview.digest`, an explicit `simulation` flag, and history summaries. Analyze responses omit `None`, but preview/publish/history routes do not: define a separate reviewed-assessment preview schema whose optional domain values may be explicit `null`; do not weaken the analyze schema. `MutationResult.response`, `error`, and history `modified_at` may also be `null`. Add `createPublicationPreview(id, narrativeEdits)`, `publishAssessment(id, previewDigest)`, and `getHistory(assetUrn)` where the asset URN is required. Generalize `ApiError` operation text so preview, publication, and history failures do not say `Analysis failed`. The preview sends only strict narrative edits with untouched values omitted; the publish client sends exactly `{ preview_digest, confirmed: true }` and never submits editable narrative or deterministic fields. All methods reject malformed API data.
+
+Before any mutation begins, atomically consume the matching stored preview from the
+repository. A preview digest is one-use even when execution or post-save search
+refresh fails, preventing retries or double-clicks from duplicating DataHub writes.
+Missing, consumed, or mismatched previews return the existing typed 409 and require
+a newly generated preview. Add repository and route tests proving one-use behavior.
 
 - [ ] **Step 3: Implement review and per-mutation outcomes**
 
-The review shows each tool name in mono type, a plain-language description, a collapsed JSON argument view, and the exact preview digest being approved. Narrative edits request a new server preview before the checkbox can enable publishing, invalidating any old digest. The publish button remains disabled until the confirmation checkbox is selected. A partial result lists successful and failed tools separately and never displays `Published` unless every mutation succeeded. Fixture results with `simulation: true` must say `Publication recorded in fixture mode` and visibly state that no DataHub write occurred; only a non-simulated complete result may say `Published to DataHub`.
+The review shows each tool name in mono type, a plain-language description, a native collapsed JSON disclosure, and the exact preview digest being approved. Use explicit client states `editing -> previewing -> review-ready -> confirmed -> publishing -> result`. Narrative edits, a new assessment, errors, or stale responses invalidate the checkbox, digest, and prior result; abort/discard stale preview requests. The publish button remains disabled until the current preview is confirmed. A 409 requires a new preview. A partial result lists successful, failed, and skipped tools separately and never displays `Published` unless every mutation succeeded. Fixture results with `simulation: true` must say `Publication recorded in fixture mode` and visibly state that no DataHub write occurred; only a non-simulated complete result may say `Published to DataHub`. If document save succeeded but history refresh returned the typed 503, state that the document may already be saved and do not offer automatic retry. Move focus to the outcome or error heading.
 
 - [ ] **Step 4: Implement DataHub-backed history**
 
-The current Phase 2 history contract provides only stable document URN, title, and
-modified date. The history page displays exactly those sourced fields in live mode;
-it must not infer risk, target asset, or a DataHub UI URL. If richer fields are
-required, expand and verify the backend contract before adding them to the UI.
-Fixture-mode history is labeled `Fixture simulation — not DataHub history`; it may
-show only locally simulated publication records. Its empty state says
-`No published assessments yet. Analyze a change and publish it to build this history.`
-Its integration-error state names DataHub and offers `Try again`.
+The Phase 2 history route requires `asset_urn` and returns only document URN, title,
+and raw nullable modified value. A direct history route without an asset URN asks
+the user to analyze or select an asset; it never calls unscoped history. Display
+exactly those sourced fields and the raw modified string when present; do not infer
+risk, target asset, dates, a DataHub UI URL, or whether an empty array proves no
+published documents. Use the honest empty wording `No assessment documents were
+returned for this asset.` The response has no gateway-mode indicator, so do not
+label a directly loaded history list as fixture or live. Only a just-completed
+`PublishResult.simulation` may display fixture-simulation wording. Integration
+errors name DataHub and offer `Try again`.
 
 - [ ] **Step 5: Run tests and commit**
 
 Run: `npm run test -- --run && npm run lint && npm run build`
 
-Expected: no-silent-write, partial publish, full publish, empty history, and history error tests pass.
+Expected: tests cover no request before confirmation, exact digest, edit invalidation,
+one-use/stale previews, complete/partial/failed/simulation outcomes, typed post-save
+503 wording, required history asset URN, empty/raw-null/error history, narrow client
+boundaries, accessible fieldset/checkbox/live status, and focus on outcomes.
 
 ```powershell
-git add apps/web
+git add apps/web services/api
 git commit -m "feat: review and publish DataHub assessments"
 ```
 
