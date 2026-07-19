@@ -1,0 +1,12 @@
+source:
+  type: dbt
+  config:
+    manifest_path: demo/dbt/target/manifest.json
+    catalog_path: demo/dbt/target/catalog.json
+    run_results_paths: [demo/dbt/target/run_results.json]
+    target_platform: postgres
+    env: PROD
+sink:
+  type: datahub-rest
+  config:
+    server: http://localhost:8080

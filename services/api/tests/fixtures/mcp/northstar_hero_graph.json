@@ -1,0 +1,195 @@
+{
+  "capture": {
+    "datahub_core_version": "1.6.0",
+    "mcp_package": "mcp-server-datahub@0.6.0",
+    "sanitized": true,
+    "mutation_tools_available": false
+  },
+  "calls": [
+    {
+      "label": "source_search",
+      "tool": "search",
+      "arguments": {
+        "query": "orders",
+        "filter": "entity_type = dataset",
+        "num_results": 10
+      }
+    },
+    {
+      "label": "dashboard_search",
+      "tool": "search",
+      "arguments": {
+        "query": "Dashboard",
+        "filter": "entity_type = dashboard",
+        "num_results": 10
+      }
+    },
+    {
+      "label": "hero_entities",
+      "tool": "get_entities",
+      "arguments": {
+        "urns": [
+          "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.analytics.daily_revenue,PROD)",
+          "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.analytics.customer_lifetime_value,PROD)",
+          "urn:li:chart:(looker,northstar_revenue)",
+          "urn:li:dashboard:(looker,executive_revenue)",
+          "urn:li:dashboard:(looker,customer_insights)",
+          "urn:li:mlModelGroup:(urn:li:dataPlatform:mlflow,northstar-customer-models,PROD)",
+          "urn:li:mlModel:(urn:li:dataPlatform:mlflow,customer-segmentation,PROD)",
+          "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.analytics.lineageguard_acceptance_target,PROD)"
+        ]
+      }
+    },
+    {
+      "label": "known_assertions",
+      "tool": "get_entities",
+      "arguments": {
+        "urns": [
+          "urn:li:assertion:northstar-daily-revenue-not-null-revenue",
+          "urn:li:assertion:northstar-ltv-not-null-customer-id"
+        ]
+      }
+    },
+    {
+      "label": "dashboard_upstream",
+      "tool": "get_lineage",
+      "arguments": {
+        "urn": "urn:li:dashboard:(looker,executive_revenue)",
+        "upstream": true,
+        "max_hops": 1
+      }
+    },
+    {
+      "label": "model_upstream",
+      "tool": "get_lineage",
+      "arguments": {
+        "urn": "urn:li:mlModel:(urn:li:dataPlatform:mlflow,customer-segmentation,PROD)",
+        "upstream": true,
+        "max_hops": 2
+      }
+    },
+    {
+      "label": "orders_downstream",
+      "tool": "get_lineage",
+      "arguments": {
+        "urn": "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.commerce.orders,PROD)",
+        "upstream": false,
+        "max_hops": 3
+      }
+    }
+  ],
+  "responses": {
+    "source_search": {
+      "total": 12,
+      "contains": [
+        "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.commerce.orders,PROD)",
+        "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.analytics.daily_revenue,PROD)",
+        "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.analytics.customer_lifetime_value,PROD)"
+      ]
+    },
+    "dashboard_search": {
+      "total": 2,
+      "urns": [
+        "urn:li:dashboard:(looker,customer_insights)",
+        "urn:li:dashboard:(looker,executive_revenue)"
+      ]
+    },
+    "hero_entities": [
+      {
+        "urn": "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.analytics.daily_revenue,PROD)",
+        "name": "daily_revenue",
+        "owner_urns": ["urn:li:corpuser:datahub"],
+        "quality_checks_field": "absent"
+      },
+      {
+        "urn": "urn:li:chart:(looker,northstar_revenue)",
+        "type": "CHART",
+        "owner_urns": ["urn:li:corpuser:datahub"],
+        "quality_checks_field": "absent"
+      },
+      {
+        "urn": "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.analytics.customer_lifetime_value,PROD)",
+        "name": "customer_lifetime_value",
+        "owner_urns": ["urn:li:corpuser:datahub"],
+        "quality_checks_field": "absent"
+      },
+      {
+        "urn": "urn:li:mlModelGroup:(urn:li:dataPlatform:mlflow,northstar-customer-models,PROD)",
+        "owner_urns": ["urn:li:corpuser:datahub"],
+        "quality_checks_field": "absent"
+      },
+      {
+        "urn": "urn:li:dashboard:(looker,executive_revenue)",
+        "type": "DASHBOARD",
+        "owner_urns": ["urn:li:corpuser:datahub"],
+        "tag_urns": ["urn:li:tag:Critical"],
+        "gateway_critical_from_tag": true,
+        "quality_checks_field": "absent"
+      },
+      {
+        "urn": "urn:li:dashboard:(looker,customer_insights)",
+        "type": "DASHBOARD",
+        "owner_urns": ["urn:li:corpuser:datahub"],
+        "quality_checks_field": "absent"
+      },
+      {
+        "urn": "urn:li:mlModel:(urn:li:dataPlatform:mlflow,customer-segmentation,PROD)",
+        "name": "customer-segmentation",
+        "description": "Customer segmentation model trained on customer lifetime value.",
+        "owner_urns": ["urn:li:corpuser:datahub"],
+        "quality_checks_field": "absent"
+      },
+      {
+        "urn": "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.analytics.lineageguard_acceptance_target,PROD)",
+        "name": "northstar.analytics.lineageguard_acceptance_target",
+        "quality_checks_field": "absent",
+        "mcp_mutation_not_run": "MCP mutation tools were disabled in the verified Core 1.6 server."
+      }
+    ],
+    "known_assertions": [
+      {
+        "urn": "urn:li:assertion:northstar-daily-revenue-not-null-revenue",
+        "type": "ASSERTION",
+        "dataset_urn": "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.analytics.daily_revenue,PROD)",
+        "field": "revenue",
+        "operator": "NOT_NULL"
+      },
+      {
+        "urn": "urn:li:assertion:northstar-ltv-not-null-customer-id",
+        "type": "ASSERTION",
+        "dataset_urn": "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.analytics.customer_lifetime_value,PROD)",
+        "field": "customer_id",
+        "operator": "NOT_NULL"
+      }
+    ],
+    "dashboard_upstream": {
+      "total": 2,
+      "returned": 2,
+      "entities": [
+        {"urn": "urn:li:chart:(looker,northstar_revenue)", "type": "CHART", "degree": 1},
+        {"urn": "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.analytics.daily_revenue,PROD)", "type": "DATASET", "degree": 1}
+      ]
+    },
+    "model_upstream": {
+      "total": 2,
+      "returned": 2,
+      "entities": [
+        {"urn": "urn:li:dataProcessInstance:lineageguard-customer-segmentation-training", "type": "DATA_PROCESS_INSTANCE", "degree": 1},
+        {"urn": "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.analytics.customer_lifetime_value,PROD)", "type": "DATASET", "degree": 2}
+      ]
+    },
+    "orders_downstream": {
+      "total": 15,
+      "contains": [
+        "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.analytics.daily_revenue,PROD)",
+        "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.analytics.customer_lifetime_value,PROD)"
+      ]
+    }
+  },
+  "quality_limitation": {
+    "known_assertions_are_readable_by_urn": true,
+    "asset_quality_checks": [],
+    "quality_coverage": 0,
+    "reason": "Core 1.6 MCP 0.6 asset reads omit asset-to-assertion mapping and usable assertion display names. DATA_QUALITY_TOOLS_ENABLED was not enabled because it is incompatible with this Core version."
+  }
+}

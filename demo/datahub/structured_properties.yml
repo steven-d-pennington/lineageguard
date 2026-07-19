@@ -1,0 +1,23 @@
+- id: lineageguard.latestRisk
+  qualified_name: lineageguard.latestRisk
+  type: string
+  cardinality: SINGLE
+  display_name: Latest LineageGuard Risk
+  entity_types: [dataset]
+  allowed_values:
+    - value: low
+    - value: medium
+    - value: high
+    - value: critical
+- id: lineageguard.assessmentDate
+  qualified_name: lineageguard.assessmentDate
+  type: date
+  cardinality: SINGLE
+  display_name: Latest LineageGuard Assessment Date
+  entity_types: [dataset]
+- id: lineageguard.assessmentId
+  qualified_name: lineageguard.assessmentId
+  type: string
+  cardinality: SINGLE
+  display_name: Latest LineageGuard Assessment ID
+  entity_types: [dataset]
