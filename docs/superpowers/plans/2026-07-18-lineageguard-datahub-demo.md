@@ -215,17 +215,15 @@ class McpToolClient:
 
 ```dotenv
 LINEAGEGUARD_GATEWAY_MODE=mcp
-DATAHUB_GMS_URL=http://localhost:8080
-DATAHUB_GMS_TOKEN=
+LINEAGEGUARD_DATAHUB_GMS_URL=http://localhost:8080
+LINEAGEGUARD_DATAHUB_GMS_TOKEN=
 # On Windows: `uvx` resolved from PATH, or an absolute path such as C:\\Tools\\uvx.exe
-DATAHUB_MCP_COMMAND=uvx
-DATAHUB_MCP_PACKAGE=mcp-server-datahub@0.6.0
-TOOLS_IS_MUTATION_ENABLED=true
-SAVE_DOCUMENT_TOOL_ENABLED=true
-SAVE_DOCUMENT_PARENT_TITLE=LineageGuard Assessments
+LINEAGEGUARD_DATAHUB_MCP_COMMAND=uvx
+LINEAGEGUARD_DATAHUB_MCP_PACKAGE=mcp-server-datahub@0.6.0
+LINEAGEGUARD_DATAHUB_MCP_PARENT_TITLE=LineageGuard Assessments
 ```
 
-At startup, discover tools and require only `CORE_READ_TOOLS` for a fresh catalog. Require `MUTATION_TOOLS` only when the mutation flag is enabled; although upstream defaults `save_document` on in that state, LineageGuard sets and requires its explicit flag to be `true` for deterministic behavior (`false` disables it). `search_documents` is dynamically hidden until at least one DataHub Document exists, so discovery must not reject a fresh catalog for its absence; after the integration gate seeds a document, refresh discovery before requiring it for history verification. Unit tests inject a fake transport and must never spawn `uvx`/`uvx.exe`.
+The application settings prefix is `LINEAGEGUARD_`; app construction translates these settings into the MCP child's unprefixed `DATAHUB_GMS_URL`, optional `DATAHUB_GMS_TOKEN`, `TOOLS_IS_MUTATION_ENABLED=true`, `SAVE_DOCUMENT_TOOL_ENABLED=true`, and `SAVE_DOCUMENT_PARENT_TITLE`. At startup, discover tools and require only `CORE_READ_TOOLS` for a fresh catalog. Require `MUTATION_TOOLS` only when the mutation flag is enabled; although upstream defaults `save_document` on in that state, LineageGuard sets and requires its explicit flag to be `true` for deterministic behavior (`false` disables it). `search_documents` is dynamically hidden until at least one DataHub Document exists, so discovery must not reject a fresh catalog for its absence; after the integration gate seeds a document, refresh discovery before requiring it for history verification. Unit tests inject a fake transport and must never spawn `uvx`/`uvx.exe`.
 
 - [ ] **Step 5: Run unit verification and commit**
 
