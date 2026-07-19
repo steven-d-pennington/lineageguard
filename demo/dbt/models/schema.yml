@@ -1,0 +1,72 @@
+version: 2
+
+sources:
+  - name: commerce
+    schema: commerce
+    tables:
+      - name: orders
+        description: Deterministic Northstar Commerce order source data.
+        columns:
+          - name: order_id
+            description: Immutable identifier for an order.
+            tests:
+              - unique
+              - not_null
+          - name: customer_id
+            description: Identifier of the customer who placed the order.
+            tests:
+              - not_null
+          - name: order_total
+            description: Monetary total for the order in USD.
+            tests:
+              - not_null
+
+models:
+  - name: stg_orders
+    description: Normalized order records from the commerce source.
+    columns:
+      - name: order_id
+        description: Immutable identifier for an order.
+        tests:
+          - unique
+          - not_null
+      - name: customer_id
+        description: Identifier of the customer who placed the order.
+        tests:
+          - not_null
+      - name: order_total
+        description: Monetary total for the order in USD.
+        tests:
+          - not_null
+  - name: daily_revenue
+    description: Daily order revenue and order counts.
+    columns:
+      - name: order_date
+        description: Calendar date on which the order was created.
+        tests:
+          - unique
+          - not_null
+      - name: revenue
+        description: Total revenue for the order date.
+        tests:
+          - not_null
+      - name: order_count
+        description: Number of orders for the order date.
+        tests:
+          - not_null
+  - name: customer_lifetime_value
+    description: Revenue and order counts grouped by customer.
+    columns:
+      - name: customer_id
+        description: Identifier of the customer.
+        tests:
+          - unique
+          - not_null
+      - name: lifetime_value
+        description: Total lifetime order value for the customer.
+        tests:
+          - not_null
+      - name: order_count
+        description: Number of orders for the customer.
+        tests:
+          - not_null

@@ -1,0 +1,13 @@
+name: northstar_demo
+version: '1.0.0'
+config-version: 2
+profile: northstar_demo
+
+model-paths: ["models"]
+
+models:
+  northstar_demo:
+    staging:
+      +materialized: view
+    marts:
+      +materialized: table
