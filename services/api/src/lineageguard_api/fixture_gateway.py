@@ -9,7 +9,11 @@ from lineageguard_api.domain import (
     MigrationChange,
     TableRef,
 )
-from lineageguard_api.errors import AssetNotFoundError
+from lineageguard_api.errors import AssetNotFoundError, IntegrationUnavailableError
+from lineageguard_api.gateway_canonicalizer import (
+    canonicalize_affected_assets,
+    sort_asset_candidates,
+)
 
 
 class FixtureDataHubGateway:
@@ -27,17 +31,19 @@ class FixtureDataHubGateway:
         exact_match = (
             table.database is not None and table.schema_name is not None and len(matches) == 1
         )
-        return [
-            AssetCandidate(
-                urn=asset["urn"],
-                name=asset["name"],
-                platform=asset["platform"],
-                database=asset["database"],
-                qualified_name=asset["qualified_name"],
-                exact_match=exact_match,
-            )
-            for asset in matches
-        ]
+        return sort_asset_candidates(
+            [
+                AssetCandidate(
+                    urn=asset["urn"],
+                    name=asset["name"],
+                    platform=asset["platform"],
+                    database=asset["database"],
+                    qualified_name=asset["qualified_name"],
+                    exact_match=exact_match,
+                )
+                for asset in matches
+            ]
+        )
 
     async def collect_evidence(self, urn: str, change: MigrationChange) -> EvidenceBundle:
         target = next((asset for asset in self.data["assets"] if asset["urn"] == urn), None)
@@ -45,12 +51,11 @@ class FixtureDataHubGateway:
             raise AssetNotFoundError(f"Selected asset was not found: {urn}")
 
         descendants = self.data["lineage"].get(urn, [])
-        assets = [AssetRef.model_validate(item) for item in descendants]
+        assets = canonicalize_affected_assets(AssetRef.model_validate(item) for item in descendants)
         owned = sum(bool(asset.owner_names) for asset in assets)
         quality = sum(bool(asset.quality_checks) for asset in assets)
         field_lineage_available = any(
-            asset.matched_field is not None
-            and asset.matched_field.lower() == change.column.lower()
+            asset.matched_field is not None and asset.matched_field.lower() == change.column.lower()
             for asset in assets
         )
         target_field_type = next(
@@ -65,6 +70,7 @@ class FixtureDataHubGateway:
             ),
             None,
         )
+        prior_assessment_urns = _related_prior_assessment_urns(self.data["prior_assessments"], urn)
         return EvidenceBundle(
             target_urn=urn,
             target_name=target["qualified_name"],
@@ -77,9 +83,8 @@ class FixtureDataHubGateway:
             owner_coverage=owned / len(assets) if assets else 0,
             quality_coverage=quality / len(assets) if assets else 0,
             field_lineage_available=field_lineage_available,
-            prior_warning_count=sum(
-                urn in assessment["asset_urns"] for assessment in self.data["prior_assessments"]
-            ),
+            prior_warning_count=len(prior_assessment_urns),
+            prior_assessment_urns=prior_assessment_urns,
             unknowns=_unknowns(
                 target_name=target["qualified_name"],
                 column=change.column,
@@ -89,6 +94,20 @@ class FixtureDataHubGateway:
                 field_lineage_available=field_lineage_available,
             ),
         )
+
+
+def _related_prior_assessment_urns(assessments: list[object], target_urn: str) -> list[str]:
+    related_urns: set[str] = set()
+    for assessment in assessments:
+        if not isinstance(assessment, dict) or target_urn not in assessment.get("asset_urns", []):
+            continue
+        assessment_urn = assessment.get("urn")
+        if not isinstance(assessment_urn, str) or not assessment_urn.strip():
+            raise IntegrationUnavailableError(
+                "Related prior assessment evidence is missing a document URN."
+            )
+        related_urns.add(assessment_urn)
+    return sorted(related_urns)
 
 
 def _unknowns(

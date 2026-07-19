@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from lineageguard_api.domain import TypeChangeClassification
+from lineageguard_api.domain import FieldTypeEvidence, TypeChangeClassification
 from lineageguard_api.errors import AssetNotFoundError, IntegrationUnavailableError
 from lineageguard_api.fixture_gateway import FixtureDataHubGateway
 from lineageguard_api.orchestrator import AnalysisOrchestrator
@@ -39,6 +39,20 @@ class InconsistentFixtureGateway(FixtureDataHubGateway):
     async def collect_evidence(self, urn: str, *args: object):  # type: ignore[no-untyped-def]
         evidence = await super().collect_evidence(urn, *args)  # type: ignore[arg-type]
         return evidence.model_copy(update={"target_urn": "urn:li:dataset:unexpected"})
+
+
+class WrongFieldTypeFixtureGateway(FixtureDataHubGateway):
+    async def collect_evidence(self, urn: str, *args: object):  # type: ignore[no-untyped-def]
+        evidence = await super().collect_evidence(urn, *args)  # type: ignore[arg-type]
+        return evidence.model_copy(
+            update={
+                "target_field_type": FieldTypeEvidence(
+                    field_name="customer_id",
+                    data_type="uuid",
+                    source_urn=urn,
+                )
+            }
+        )
 
 
 @pytest.mark.asyncio
@@ -92,6 +106,25 @@ async def test_analyze_numeric_type_change_uses_fixture_type_evidence() -> None:
 
 
 @pytest.mark.asyncio
+async def test_analyze_rejects_type_evidence_for_a_different_field() -> None:
+    orchestrator = AnalysisOrchestrator(
+        WrongFieldTypeFixtureGateway(FIXTURE_PATH), DeterministicReportGenerator()
+    )
+
+    with pytest.raises(
+        IntegrationUnavailableError,
+        match=(
+            r"^Gateway target field type does not match requested column: "
+            r"expected order_total, got customer_id\.$"
+        ),
+    ):
+        await orchestrator.analyze(
+            "ALTER TABLE commerce.orders ALTER COLUMN order_total TYPE numeric(8,2);",
+            selected_urn=None,
+        )
+
+
+@pytest.mark.asyncio
 async def test_analyze_requires_confirmation_for_ambiguous_candidates() -> None:
     result = await service().analyze(
         "ALTER TABLE orders RENAME COLUMN customer_id TO buyer_id;", selected_urn=None
@@ -99,11 +132,13 @@ async def test_analyze_requires_confirmation_for_ambiguous_candidates() -> None:
 
     assert result.status == "needs_asset_confirmation"
     assert result.assessment is None
-    assert [candidate.urn for candidate in result.candidates] == [ORDERS_URN, ARCHIVE_ORDERS_URN]
+    assert [candidate.urn for candidate in result.candidates] == [ARCHIVE_ORDERS_URN, ORDERS_URN]
 
 
 @pytest.mark.asyncio
-async def test_analyze_returns_a_typed_asset_not_found_outcome_when_no_candidates_are_found() -> None:
+async def test_analyze_returns_a_typed_asset_not_found_outcome_when_no_candidates_are_found() -> (
+    None
+):
     result = await service().analyze(
         "ALTER TABLE commerce.missing ADD COLUMN buyer_id text;", selected_urn=None
     )

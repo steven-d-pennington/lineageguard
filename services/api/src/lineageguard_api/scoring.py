@@ -53,9 +53,7 @@ def classify_type_change(
     return _classify_numeric_capacity(target_field_type.data_type, change.new_type)
 
 
-def _classify_numeric_capacity(
-    current_type: str, new_type: str
-) -> TypeChangeClassification:
+def _classify_numeric_capacity(current_type: str, new_type: str) -> TypeChangeClassification:
     current_decimal = _decimal_capacity(current_type)
     new_decimal = _decimal_capacity(new_type)
     if current_decimal is not None and new_decimal is not None:
@@ -87,7 +85,9 @@ def _decimal_capacity(value: str) -> tuple[int | None, int | None] | None:
 def _compare_capacity(
     current: tuple[int | None, int | None], new: tuple[int | None, int | None]
 ) -> TypeChangeClassification:
-    if any(_is_narrower(new_value, current_value) for current_value, new_value in zip(current, new)):
+    if any(
+        _is_narrower(new_value, current_value) for current_value, new_value in zip(current, new)
+    ):
         return TypeChangeClassification.NUMERIC_NARROWING
     if any(_is_wider(new_value, current_value) for current_value, new_value in zip(current, new)):
         return TypeChangeClassification.NUMERIC_WIDENING
@@ -95,14 +95,18 @@ def _compare_capacity(
 
 
 def _is_narrower(new_value: int | None, current_value: int | None) -> bool:
-    return current_value is None and new_value is not None or (
-        current_value is not None and new_value is not None and new_value < current_value
+    return (
+        current_value is None
+        and new_value is not None
+        or (current_value is not None and new_value is not None and new_value < current_value)
     )
 
 
 def _is_wider(new_value: int | None, current_value: int | None) -> bool:
-    return new_value is None and current_value is not None or (
-        current_value is not None and new_value is not None and new_value > current_value
+    return (
+        new_value is None
+        and current_value is not None
+        or (current_value is not None and new_value is not None and new_value > current_value)
     )
 
 
@@ -150,6 +154,7 @@ def _severity_factor(
 def score(change: MigrationChange, evidence: EvidenceBundle) -> ScoreCard:
     classification = classify_type_change(change, evidence)
     factors = [_severity_factor(change, classification)]
+    affected_assets = sorted(evidence.affected_assets, key=lambda asset: asset.urn)
     raw_impact = (
         min(15, evidence.downstream_count * 2)
         + min(6, evidence.dashboard_count * 3)
@@ -165,11 +170,11 @@ def score(change: MigrationChange, evidence: EvidenceBundle) -> ScoreCard:
                 code="downstream_impact",
                 label="Downstream business impact",
                 points=impact,
-                evidence_urns=[asset.urn for asset in evidence.affected_assets],
+                evidence_urns=[asset.urn for asset in affected_assets],
             )
         )
     if evidence.critical_count:
-        critical_asset_urns = [asset.urn for asset in evidence.affected_assets if asset.critical]
+        critical_asset_urns = [asset.urn for asset in affected_assets if asset.critical]
         factors.append(
             ScoreFactor(
                 code="critical_assets",
@@ -183,11 +188,17 @@ def score(change: MigrationChange, evidence: EvidenceBundle) -> ScoreCard:
         round((1 - evidence.owner_coverage) * 3 + (1 - evidence.quality_coverage) * 3),
     )
     if governance_gap:
+        governance_gap_urns = [
+            asset.urn
+            for asset in affected_assets
+            if not asset.owner_names or not asset.quality_checks
+        ] or [evidence.target_urn]
         factors.append(
             ScoreFactor(
                 code="governance_gap",
                 label="Ownership or quality coverage is incomplete",
                 points=governance_gap,
+                evidence_urns=governance_gap_urns,
             )
         )
     if not evidence.field_lineage_available:
@@ -198,6 +209,7 @@ def score(change: MigrationChange, evidence: EvidenceBundle) -> ScoreCard:
                     code="missing_lineage",
                     label="Field-level lineage is unavailable",
                     points=lineage_uncertainty,
+                    evidence_urns=[evidence.target_urn],
                 )
             )
     if evidence.prior_warning_count:
@@ -206,6 +218,7 @@ def score(change: MigrationChange, evidence: EvidenceBundle) -> ScoreCard:
                 code="history",
                 label="Prior related warnings exist",
                 points=min(MAX_HISTORY, evidence.prior_warning_count * 5),
+                evidence_urns=sorted(evidence.prior_assessment_urns),
             )
         )
     risk = sum(factor.points for factor in factors)

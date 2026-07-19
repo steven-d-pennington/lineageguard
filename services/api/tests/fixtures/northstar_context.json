@@ -89,6 +89,7 @@
   "prior_assessments": [
     {
       "id": "assessment-2026-07-01",
+      "urn": "urn:li:document:lineageguard-assessment-2026-07-01",
       "asset_urns": [
         "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.commerce.orders,PROD)"
       ],

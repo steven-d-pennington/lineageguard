@@ -38,6 +38,11 @@ def _evidence(**overrides: object) -> EvidenceBundle:
         "field_lineage_available": True,
     }
     values.update(overrides)
+    if "prior_assessment_urns" not in values:
+        values["prior_assessment_urns"] = [
+            f"urn:document:prior:{index}"
+            for index in range(int(values.get("prior_warning_count", 0)))
+        ]
     if "affected_assets" not in values:
         downstream_count = int(values["downstream_count"])
         dashboard_count = int(values["dashboard_count"])
@@ -286,7 +291,9 @@ def test_critical_factor_maps_only_marked_critical_asset_urns() -> None:
     )
 
     result = score(_change(ChangeKind.DROP_COLUMN), evidence)
-    critical_factor = next(factor for factor in result.risk_factors if factor.code == "critical_assets")
+    critical_factor = next(
+        factor for factor in result.risk_factors if factor.code == "critical_assets"
+    )
 
     assert critical_factor.evidence_urns == ["urn:dashboard:revenue", "urn:ml:forecast"]
 
@@ -344,3 +351,96 @@ def test_evidence_preserves_per_asset_quality_provenance() -> None:
     )
 
     assert evidence.affected_assets[0].quality_checks == ["freshness"]
+
+
+def test_evidence_rejects_duplicate_noncanonical_affected_assets() -> None:
+    duplicated_asset = AssetRef(
+        urn="urn:dashboard:revenue",
+        name="Revenue",
+        entity_type="dashboard",
+        owner_names=["Finance"],
+        quality_checks=["freshness"],
+    )
+
+    with pytest.raises(ValidationError, match="duplicate"):
+        _evidence(
+            downstream_count=2,
+            dashboard_count=2,
+            affected_assets=[duplicated_asset, duplicated_asset],
+            owner_coverage=1.0,
+            quality_coverage=1.0,
+        )
+
+
+@pytest.mark.parametrize(
+    ("prior_warning_count", "prior_assessment_urns", "message"),
+    [
+        (1, [], "prior_warning_count"),
+        (2, ["urn:document:prior", "urn:document:prior"], "unique"),
+    ],
+)
+def test_evidence_validates_prior_assessment_provenance(
+    prior_warning_count: int, prior_assessment_urns: list[str], message: str
+) -> None:
+    with pytest.raises(ValidationError, match=message):
+        _evidence(
+            prior_warning_count=prior_warning_count,
+            prior_assessment_urns=prior_assessment_urns,
+        )
+
+
+def test_risk_factors_include_their_governance_lineage_and_history_provenance() -> None:
+    owner_gap = AssetRef(
+        urn="urn:dashboard:revenue",
+        name="Revenue",
+        entity_type="dashboard",
+        quality_checks=["freshness"],
+    )
+    quality_gap = AssetRef(
+        urn="urn:ml:forecast",
+        name="Forecast",
+        entity_type="mlModel",
+        owner_names=["Data Science"],
+    )
+    evidence = _evidence(
+        target_urn="urn:orders",
+        downstream_count=2,
+        dashboard_count=1,
+        ml_asset_count=1,
+        affected_assets=[owner_gap, quality_gap],
+        owner_coverage=0.5,
+        quality_coverage=0.5,
+        field_lineage_available=False,
+        prior_warning_count=2,
+        prior_assessment_urns=["urn:document:prior:one", "urn:document:prior:two"],
+    )
+
+    factors = {
+        factor.code: factor
+        for factor in score(_change(ChangeKind.DROP_COLUMN), evidence).risk_factors
+    }
+
+    assert factors["governance_gap"].evidence_urns == [
+        "urn:dashboard:revenue",
+        "urn:ml:forecast",
+    ]
+    assert factors["missing_lineage"].evidence_urns == ["urn:orders"]
+    assert factors["history"].evidence_urns == [
+        "urn:document:prior:one",
+        "urn:document:prior:two",
+    ]
+
+
+def test_governance_gap_uses_the_target_when_no_affected_asset_can_supply_provenance() -> None:
+    evidence = _evidence(
+        target_urn="urn:orders",
+        owner_coverage=0.0,
+        quality_coverage=0.0,
+    )
+
+    factors = {
+        factor.code: factor
+        for factor in score(_change(ChangeKind.DROP_COLUMN), evidence).risk_factors
+    }
+
+    assert factors["governance_gap"].evidence_urns == ["urn:orders"]

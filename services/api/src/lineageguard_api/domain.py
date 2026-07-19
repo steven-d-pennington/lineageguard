@@ -77,14 +77,22 @@ class EvidenceBundle(BaseModel):
     quality_coverage: float = Field(ge=0, le=1)
     field_lineage_available: bool
     prior_warning_count: int = Field(default=0, ge=0)
+    prior_assessment_urns: list[str] = Field(default_factory=list)
     unknowns: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def totals_match_canonical_affected_assets(self) -> Self:
-        if self.target_field_type is not None and self.target_field_type.source_urn != self.target_urn:
+        if (
+            self.target_field_type is not None
+            and self.target_field_type.source_urn != self.target_urn
+        ):
             raise ValueError("target_field_type must be sourced from the target asset")
 
         assets = self.affected_assets
+        if len({asset.urn for asset in assets}) != len(assets):
+            raise ValueError(
+                "affected_assets must not contain duplicate URNs; canonicalize gateway evidence first"
+            )
         asset_count = len(assets)
         expected_counts = {
             "downstream_count": asset_count,
@@ -107,6 +115,14 @@ class EvidenceBundle(BaseModel):
         )
         if not isclose(self.quality_coverage, expected_quality_coverage, abs_tol=1e-9):
             raise ValueError("quality_coverage must match canonical affected_assets")
+
+        prior_assessment_urns = self.prior_assessment_urns
+        if any(not assessment_urn.strip() for assessment_urn in prior_assessment_urns):
+            raise ValueError("prior_assessment_urns must be nonblank")
+        if len(set(prior_assessment_urns)) != len(prior_assessment_urns):
+            raise ValueError("prior_assessment_urns must be unique")
+        if self.prior_warning_count != len(prior_assessment_urns):
+            raise ValueError("prior_warning_count must match prior_assessment_urns")
         return self
 
 

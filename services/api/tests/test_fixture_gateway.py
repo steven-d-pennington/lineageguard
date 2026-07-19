@@ -4,9 +4,11 @@ from pathlib import Path
 import pytest
 
 from lineageguard_api.domain import ChangeKind, MigrationChange, TableRef
-from lineageguard_api.errors import LineageGuardError
+from lineageguard_api.errors import IntegrationUnavailableError, LineageGuardError
 from lineageguard_api.fixture_gateway import FixtureDataHubGateway
 from lineageguard_api.gateway import DataHubGateway
+from lineageguard_api.orchestrator import AnalysisOrchestrator
+from lineageguard_api.report_generator import DeterministicReportGenerator
 
 
 FIXTURE_PATH = Path("tests/fixtures/northstar_context.json")
@@ -104,7 +106,9 @@ async def test_fixture_gateway_filters_database_qualified_matches_before_selecti
 async def test_fixture_gateway_does_not_mark_multiple_database_qualified_matches_exact() -> None:
     gateway = FixtureDataHubGateway(FIXTURE_PATH)
     replica = dict(gateway.data["assets"][0])
-    replica["urn"] = "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.commerce.orders_replica,PROD)"
+    replica["urn"] = (
+        "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.commerce.orders_replica,PROD)"
+    )
     replica["platform"] = "postgres_replica"
     gateway.data["assets"].append(replica)
 
@@ -127,6 +131,7 @@ async def test_fixture_gateway_normalizes_coverage_history_and_field_lineage() -
     assert evidence.quality_coverage == pytest.approx(4 / 7)
     assert evidence.field_lineage_available is True
     assert evidence.prior_warning_count == 1
+    assert evidence.prior_assessment_urns == ["urn:li:document:lineageguard-assessment-2026-07-01"]
     assert evidence.critical_count == 1
     assert sum(asset.critical for asset in evidence.affected_assets) == 1
     assert [asset.name for asset in evidence.affected_assets if asset.critical] == [
@@ -181,8 +186,8 @@ async def test_fixture_gateway_requires_schema_when_search_is_ambiguous() -> Non
     candidates = await gateway.search_assets(TableRef(name="orders"))
 
     assert [candidate.qualified_name for candidate in candidates] == [
-        "northstar.commerce.orders",
         "northstar.archive.orders",
+        "northstar.commerce.orders",
     ]
     assert all(candidate.exact_match is False for candidate in candidates)
 
@@ -236,3 +241,94 @@ async def test_fixture_gateway_rejects_an_unknown_selected_urn() -> None:
 
     assert type(error.value).__name__ == "AssetNotFoundError"
     assert str(error.value) == f"Selected asset was not found: {missing_urn}"
+
+
+@pytest.mark.asyncio
+async def test_fixture_gateway_canonicalizes_duplicate_and_permuted_descendants(
+    tmp_path: Path,
+) -> None:
+    fixture_data = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+    descendants = fixture_data["lineage"][ORDERS_URN]
+    duplicate = {
+        **descendants[0],
+        "hop": 3,
+        "owner_names": ["Data Platform", "Analytics Engineering"],
+        "quality_checks": ["volume_check", "not_null_customer_id"],
+        "critical": True,
+    }
+
+    first_fixture = tmp_path / "duplicate-first.json"
+    first_fixture.write_text(
+        json.dumps(
+            {
+                **fixture_data,
+                "lineage": {ORDERS_URN: [*descendants, duplicate]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    second_fixture = tmp_path / "duplicate-second.json"
+    second_fixture.write_text(
+        json.dumps(
+            {
+                **fixture_data,
+                "lineage": {ORDERS_URN: list(reversed([*descendants, duplicate]))},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    first = await AnalysisOrchestrator(
+        FixtureDataHubGateway(first_fixture), DeterministicReportGenerator()
+    ).analyze("ALTER TABLE commerce.orders DROP COLUMN customer_id;", selected_urn=None)
+    second = await AnalysisOrchestrator(
+        FixtureDataHubGateway(second_fixture), DeterministicReportGenerator()
+    ).analyze("ALTER TABLE commerce.orders DROP COLUMN customer_id;", selected_urn=None)
+
+    assert first.assessment.evidence.affected_assets == second.assessment.evidence.affected_assets
+    assert first.assessment.evidence.downstream_count == 7
+    assert first.assessment.score == second.assessment.score
+    assert first.assessment.claims == second.assessment.claims
+
+    order_facts = next(
+        asset
+        for asset in first.assessment.evidence.affected_assets
+        if asset.urn
+        == "urn:li:dataset:(urn:li:dataPlatform:dbt,northstar.analytics.order_facts,PROD)"
+    )
+    assert order_facts.hop == 1
+    assert order_facts.critical is True
+    assert order_facts.owner_names == ["Analytics Engineering", "Data Platform"]
+    assert order_facts.quality_checks == ["not_null_customer_id", "volume_check"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("duplicate_patch", "error_message"),
+    [
+        ({"name": "conflicting_order_facts"}, "Conflicting identity for affected asset"),
+        ({"entity_type": "mlModel"}, "Conflicting identity for affected asset"),
+        ({"matched_field": "conflicting_field"}, "Conflicting field lineage for affected asset"),
+    ],
+)
+async def test_fixture_gateway_rejects_irreconcilable_duplicate_descendants(
+    tmp_path: Path, duplicate_patch: dict[str, object], error_message: str
+) -> None:
+    fixture_data = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+    descendants = fixture_data["lineage"][ORDERS_URN]
+    duplicate = {**descendants[0], **duplicate_patch}
+    fixture_path = tmp_path / "conflicting-duplicate.json"
+    fixture_path.write_text(
+        json.dumps(
+            {
+                **fixture_data,
+                "lineage": {ORDERS_URN: [*descendants, duplicate]},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    gateway = FixtureDataHubGateway(fixture_path)
+
+    with pytest.raises(IntegrationUnavailableError, match=error_message):
+        await gateway.collect_evidence(ORDERS_URN, orders_type_change("numeric(8,2)"))

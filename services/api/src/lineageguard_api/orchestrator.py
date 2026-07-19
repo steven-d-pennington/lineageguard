@@ -37,6 +37,11 @@ class AnalysisOrchestrator:
             )
         resolved_change = change
         if change.kind is ChangeKind.CHANGE_TYPE and evidence.target_field_type is not None:
+            if evidence.target_field_type.field_name.lower() != change.column.lower():
+                raise IntegrationUnavailableError(
+                    "Gateway target field type does not match requested column: "
+                    f"expected {change.column}, got {evidence.target_field_type.field_name}."
+                )
             resolved_change = change.model_copy(
                 update={"old_type": evidence.target_field_type.data_type}
             )

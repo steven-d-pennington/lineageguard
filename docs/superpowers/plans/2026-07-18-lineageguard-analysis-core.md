@@ -1010,6 +1010,42 @@ contract and remains the adapter boundary for Phase 2.
   with required Northstar counts and fewer than 300 lines, plus real HTTP health, hero,
   no-match, and controlled 503 requests before Phase 1 is accepted.
 
+## Phase 1 Follow-up Corrections
+
+This section further refines the canonical evidence contract after the final-review
+re-review. It supersedes any earlier illustrative behavior that would allow these
+states to be silently normalized or unsourced.
+
+- Before copying a target field type into `MigrationChange.old_type`, the
+  orchestrator compares `FieldTypeEvidence.field_name` with the requested change
+  column case-insensitively. A mismatch raises `IntegrationUnavailableError` with
+  the expected and received field names; type classification must not proceed from
+  a different field's schema evidence.
+- Gateway adapters normalize lineage through the reusable
+  `gateway_canonicalizer.py` boundary. Repeated descendant URNs are coalesced by
+  minimum hop, merged owner and quality sets, and logical-OR criticality, then
+  sorted by URN. Conflicting asset identity or matched-field metadata fails closed
+  with `IntegrationUnavailableError`. Candidate choices are sorted
+  deterministically before return.
+- `EvidenceBundle` rejects duplicate affected-asset URNs so adapters cannot submit
+  uncanonicalized lineage after aggregate counts have been computed.
+- Historical warnings carry their unique prior-assessment document URNs. The
+  warning count must exactly equal that provenance list, and the fixture refuses a
+  related history record without a stable document URN. History, governance-gap,
+  and missing-lineage score factors expose the document or asset URNs that support
+  them.
+
+### Follow-up acceptance checks
+
+- A mismatched target type field returns the precise `IntegrationUnavailableError`
+  before `old_type` is copied.
+- Duplicate and permuted descendant input produces the same canonical affected
+  assets, downstream count, score, and report claims; conflicting identity or field
+  metadata is rejected.
+- Duplicate `EvidenceBundle` assets and inconsistent/duplicate prior-assessment
+  provenance are rejected. Fixture history exposes a stable document URN, and all
+  three evidence-derived score factors expose their source URNs.
+
 ## Phase 1 Acceptance Gate
 
 Run from `services/api`:
