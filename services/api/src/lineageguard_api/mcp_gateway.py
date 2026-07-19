@@ -311,8 +311,20 @@ def _require_entity(
 
 def _asset_ref_from_mcp(raw: Mapping[str, object], entity: Mapping[str, object]) -> AssetRef:
     urn = _required_text(raw, "urn", "lineage entity")
-    name = _text(raw, "name") or _entity_name(entity)
-    entity_type = _normalize_entity_type(_text(raw, "entityType", "entity_type", "type") or _text(entity, "entityType", "entity_type", "type") or _entity_type_from_urn(urn))
+    name = _entity_name(entity)
+    raw_name = _summary_entity_name(raw)
+    if raw_name is not None and not _equivalent_entity_names(raw_name, name):
+        raise IntegrationUnavailableError(
+            f"Conflicting lineage identity for fetched entity {urn}: name differs."
+        )
+    entity_type = _normalize_entity_type(
+        _text(entity, "entityType", "entity_type", "type") or _entity_type_from_urn(urn)
+    )
+    raw_entity_type = _text(raw, "entityType", "entity_type", "type")
+    if raw_entity_type is not None and not _equivalent_entity_types(raw_entity_type, entity_type):
+        raise IntegrationUnavailableError(
+            f"Conflicting lineage identity for fetched entity {urn}: type differs."
+        )
     hop = _integer(raw.get("hop", raw.get("hops", 0)), "lineage hop")
     return AssetRef(
         urn=urn,
@@ -327,6 +339,29 @@ def _asset_ref_from_mcp(raw: Mapping[str, object], entity: Mapping[str, object])
         or _has_critical_tag(entity),
         matched_field=_text(raw, "matchedField", "matched_field") or _matched_lineage_field(raw),
     )
+
+
+def _summary_entity_name(item: Mapping[str, object]) -> str | None:
+    properties = item.get("properties")
+    return _text(item, "name", "qualifiedName", "qualified_name") or (
+        _text(properties, "name") if isinstance(properties, Mapping) else None
+    )
+
+
+def _equivalent_entity_names(left: str, right: str) -> bool:
+    if left.casefold() == right.casefold():
+        return True
+    left_parts = left.split(".")
+    right_parts = right.split(".")
+    return (
+        len(left_parts) > 1 and left_parts[-1].casefold() == right.casefold()
+    ) or (
+        len(right_parts) > 1 and right_parts[-1].casefold() == left.casefold()
+    )
+
+
+def _equivalent_entity_types(left: str, right: str) -> bool:
+    return left.casefold().replace("_", "") == right.casefold().replace("_", "")
 
 
 def _without_field_lineage(item: Mapping[str, object]) -> Mapping[str, object]:

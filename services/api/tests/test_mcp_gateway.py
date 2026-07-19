@@ -12,7 +12,7 @@ from lineageguard_api.domain import (
     TypeChangeClassification,
 )
 from lineageguard_api.errors import IntegrationUnavailableError
-from lineageguard_api.mcp_gateway import McpDataHubGateway, _entity_name
+from lineageguard_api.mcp_gateway import McpDataHubGateway, _asset_ref_from_mcp, _entity_name
 from lineageguard_api.scoring import score
 
 
@@ -285,6 +285,10 @@ async def test_live_core_v160_mcp_v060_payloads_preserve_real_northstar_evidence
     assert [asset.urn for asset in evidence.affected_assets] == [
         "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.analytics.order_facts,PROD)",
         "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.analytics.order_metrics,PROD)",
+    ]
+    assert [asset.name for asset in evidence.affected_assets] == [
+        "northstar.analytics.order_facts",
+        "northstar.analytics.order_metrics",
     ]
     assert evidence.affected_assets[0].owner_names == ["analytics-engineering"]
     assert evidence.affected_assets[0].critical is True
@@ -570,3 +574,34 @@ def test_entity_name_uses_a_stable_identifier_for_unnamed_technical_entities(
 def test_entity_name_rejects_unnamed_entities_with_invalid_urns(urn: str) -> None:
     with pytest.raises(IntegrationUnavailableError, match="stable name"):
         _entity_name({"urn": urn})
+
+
+def test_lineage_identity_uses_authoritative_qualified_entity_name() -> None:
+    urn = "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.commerce.orders,PROD)"
+
+    asset = _asset_ref_from_mcp(
+        {"urn": urn, "name": "orders", "entityType": "DATASET", "hop": 1},
+        {"urn": urn, "name": "northstar.commerce.orders", "entityType": "dataset"},
+    )
+
+    assert asset.name == "northstar.commerce.orders"
+    assert asset.entity_type == "dataset"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        {"name": "archive_orders", "entityType": "dataset"},
+        {"name": "orders", "entityType": "dashboard"},
+    ],
+)
+def test_lineage_identity_rejects_raw_summary_that_contradicts_fetched_entity(
+    raw: dict[str, str],
+) -> None:
+    urn = "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.commerce.orders,PROD)"
+
+    with pytest.raises(IntegrationUnavailableError, match="lineage identity"):
+        _asset_ref_from_mcp(
+            {"urn": urn, "hop": 1, **raw},
+            {"urn": urn, "name": "northstar.commerce.orders", "entityType": "dataset"},
+        )
