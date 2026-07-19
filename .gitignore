@@ -30,6 +30,12 @@ ENV/
 env/
 .env
 .env.*
+!.env.example
+
+# Local dbt state and generated artifacts
+demo/dbt/profiles.yml
+demo/dbt/target/
+demo/dbt/logs/
 
 # Tool caches
 .pytest_cache/

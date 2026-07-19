@@ -655,6 +655,7 @@ git commit -m "feat: read DataHub context through MCP"
 ### Task 3: Build the Northstar PostgreSQL and dbt data estate
 
 **Files:**
+- Modify: `.gitignore`
 - Create: `demo/compose.yaml`
 - Create: `demo/.env.example`
 - Create: `demo/postgres/init.sql`
@@ -740,13 +741,17 @@ group by 1
 
 - [ ] **Step 5: Build and test dbt**
 
-Run from `demo/dbt` with a copied local profile:
+Run from `demo/dbt` with `profiles.example.yml` copied locally to the ignored
+`profiles.yml`, then build and generate the documentation catalog:
 
 ```powershell
 uvx --from "dbt-core==1.10.*" --with "dbt-postgres==1.9.*" dbt build --profiles-dir .
+uvx --from "dbt-core==1.10.*" --with "dbt-postgres==1.9.*" dbt docs generate --profiles-dir .
 ```
 
-Expected: all three models and declared tests pass; `target/manifest.json`, `catalog.json`, and `run_results.json` exist.
+Expected: all three models and declared tests pass; ignored local state includes
+`profiles.yml`, `target/`, and `logs/`; `target/manifest.json`, `catalog.json`, and
+`run_results.json` exist without entering the commit.
 
 - [ ] **Step 6: Commit the testable data estate**
 
