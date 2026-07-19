@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from lineageguard_api.errors import (
@@ -89,6 +90,13 @@ def create_app() -> FastAPI:
         )
 
     app = FastAPI(title="LineageGuard API", version="0.1.0", lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.allowed_origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST"],
+        allow_headers=["content-type"],
+    )
     app.state.settings = settings
     app.state.gateway = gateway
     app.state.publication_tools = publication_tools

@@ -49,3 +49,19 @@ def test_mcp_configuration_translates_prefixed_parent_title(
     app = create_app()
 
     assert app.state.gateway.tools.config.env["SAVE_DOCUMENT_PARENT_TITLE"] == "Acceptance Reports"
+
+
+def test_settings_reads_allowed_origins_as_a_json_array(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        "LINEAGEGUARD_ALLOWED_ORIGINS",
+        '["https://lineageguard.example", "http://localhost:3000"]',
+    )
+
+    settings = Settings()
+
+    assert settings.allowed_origins == [
+        "https://lineageguard.example",
+        "http://localhost:3000",
+    ]

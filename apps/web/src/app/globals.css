@@ -144,6 +144,90 @@ a {
   content: "";
 }
 
+.migration-editor {
+  display: grid;
+  gap: 1rem;
+}
+
+.editor-heading p,
+.editor-heading label,
+.editor-help,
+.editor-actions button {
+  font: 0.8125rem/1.35 var(--font-mono), monospace;
+}
+
+.editor-heading p {
+  margin: 0 0 0.25rem;
+  color: var(--blueprint);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.editor-heading label {
+  font-family: var(--font-body), system-ui, sans-serif;
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.migration-editor textarea {
+  width: 100%;
+  resize: vertical;
+  border: 1px solid var(--carbon);
+  border-radius: 0;
+  padding: 0.875rem;
+  background: var(--surface);
+  color: var(--carbon);
+  font: 0.875rem/1.5 var(--font-mono), monospace;
+}
+
+.editor-help {
+  margin: -0.5rem 0 0;
+  color: color-mix(in srgb, var(--carbon) 70%, transparent);
+}
+
+.editor-actions,
+.example-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.625rem;
+}
+
+.editor-actions {
+  justify-content: space-between;
+}
+
+.editor-actions button {
+  min-height: 2.5rem;
+  border: 1px solid var(--carbon);
+  padding: 0.5rem 0.75rem;
+  background: var(--surface);
+  color: var(--carbon);
+  cursor: pointer;
+}
+
+.editor-actions > button {
+  border-color: var(--blueprint);
+  background: var(--blueprint);
+  color: var(--surface);
+}
+
+.editor-actions button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 @media (max-width: 720px) {
   .app-header {
     grid-template-columns: 1fr auto;
