@@ -66,10 +66,14 @@ class McpDataHubGateway:
 
     async def collect_evidence(self, urn: str, change: MigrationChange) -> EvidenceBundle:
         lineage_arguments: dict[str, object] = {"urn": urn, "upstream": False, "max_hops": 3}
-        if change.kind is not ChangeKind.ADD_COLUMN:
-            lineage_arguments["column"] = change.column
         lineage = await self._call("get_lineage", lineage_arguments)
         raw_descendants = _lineage_items(lineage)
+        field_descendants: list[Mapping[str, object]] = []
+        if change.kind is not ChangeKind.ADD_COLUMN:
+            field_lineage = await self._call(
+                "get_lineage", {**lineage_arguments, "column": change.column}
+            )
+            field_descendants = _lineage_items(field_lineage)
         entity_urns = sorted({_required_text(item, "urn", "lineage entity") for item in raw_descendants})
         entities = await self._call("get_entities", {"urns": [urn, *entity_urns]})
         details = _entities_by_urn(entities)
@@ -92,8 +96,23 @@ class McpDataHubGateway:
             field_payload = None
 
         assets = canonicalize_affected_assets(
-            _asset_ref_from_mcp(item, _require_entity(details, _required_text(item, "urn", "lineage entity")))
+            _asset_ref_from_mcp(
+                _without_field_lineage(item),
+                _require_entity(details, _required_text(item, "urn", "lineage entity")),
+            )
             for item in raw_descendants
+        )
+        affected_urns = {asset.urn for asset in assets}
+        assets = _merge_field_lineage(
+            assets,
+            canonicalize_affected_assets(
+                _asset_ref_from_mcp(
+                    item,
+                    _require_entity(details, _required_text(item, "urn", "lineage entity")),
+                )
+                for item in field_descendants
+                if _required_text(item, "urn", "lineage entity") in affected_urns
+            ),
         )
         target_field_type = _target_field_type(field_payload, change, urn)
         prior_assessment_urns = _related_document_urns(history, urn, target)
@@ -308,6 +327,40 @@ def _asset_ref_from_mcp(raw: Mapping[str, object], entity: Mapping[str, object])
         or _has_critical_tag(entity),
         matched_field=_text(raw, "matchedField", "matched_field") or _matched_lineage_field(raw),
     )
+
+
+def _without_field_lineage(item: Mapping[str, object]) -> Mapping[str, object]:
+    """Keep unfiltered lineage strictly about asset reachability and impact."""
+    return {
+        key: value
+        for key, value in item.items()
+        if key not in {"lineageColumns", "matchedField", "matched_field"}
+    }
+
+
+def _merge_field_lineage(
+    assets: list[AssetRef], field_assets: list[AssetRef]
+) -> list[AssetRef]:
+    """Attach column provenance without permitting it to add blast-radius assets."""
+    field_by_urn = {asset.urn: asset for asset in field_assets}
+    merged: list[AssetRef] = []
+    for asset in assets:
+        field_asset = field_by_urn.get(asset.urn)
+        if field_asset is None:
+            merged.append(asset)
+            continue
+        if (
+            asset.name.casefold() != field_asset.name.casefold()
+            or asset.entity_type != field_asset.entity_type
+        ):
+            raise IntegrationUnavailableError(
+                f"Conflicting identity for affected asset {asset.urn}: field lineage differs."
+            )
+        if field_asset.matched_field is None:
+            merged.append(asset)
+            continue
+        merged.append(asset.model_copy(update={"matched_field": field_asset.matched_field}))
+    return merged
 
 
 def _normalize_entity_type(entity_type: str) -> str:
@@ -551,9 +604,12 @@ def _boolean(value: object) -> bool:
 
 def _entity_name(entity: Mapping[str, object]) -> str:
     schema_metadata = entity.get("schemaMetadata")
+    properties = entity.get("properties")
     name = (
         _text(schema_metadata, "name") if isinstance(schema_metadata, Mapping) else None
-    ) or _text(entity, "name", "qualifiedName", "qualified_name")
+    ) or _text(entity, "name", "qualifiedName", "qualified_name") or (
+        _text(properties, "name") if isinstance(properties, Mapping) else None
+    )
     if name is None:
         raise IntegrationUnavailableError("DataHub MCP entity is missing a stable name.")
     return name
@@ -598,13 +654,20 @@ def _owner_names(item: Mapping[str, object]) -> list[str]:
     owners = ownership.get("owners")
     if not isinstance(owners, list):
         return []
-    names = [
-        _text(owner, "name")
-        for entry in owners
-        if isinstance(entry, Mapping)
-        if isinstance(owner := entry.get("owner"), Mapping)
-    ]
+    names = [_owner_name(entry) for entry in owners if isinstance(entry, Mapping)]
     return sorted({name for name in names if name is not None})
+
+
+def _owner_name(entry: Mapping[str, object]) -> str | None:
+    owner = entry.get("owner")
+    if isinstance(owner, str) and owner.strip():
+        return owner.strip()
+    if not isinstance(owner, Mapping):
+        return None
+    properties = owner.get("properties")
+    return (
+        _text(properties, "displayName", "name") if isinstance(properties, Mapping) else None
+    ) or _text(owner, "displayName", "name", "urn")
 
 
 def _has_critical_tag(item: Mapping[str, object]) -> bool:

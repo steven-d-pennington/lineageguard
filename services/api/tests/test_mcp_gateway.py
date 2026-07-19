@@ -271,6 +271,7 @@ async def test_decodes_recorded_v060_structured_response_wrappers() -> None:
 @pytest.mark.asyncio
 async def test_live_core_v160_mcp_v060_payloads_preserve_real_northstar_evidence() -> None:
     live = payload("northstar_live_mcp.json")
+    live["responses"]["get_lineage"] *= 2
     tools = RecordingTools(live["responses"])
     gateway = McpDataHubGateway(tools)
 
@@ -294,7 +295,12 @@ async def test_live_core_v160_mcp_v060_payloads_preserve_real_northstar_evidence
     assert evidence.prior_assessment_urns == [
         "urn:li:document:shared-f6098f0e-ba26-408b-bb0c-2163cfddf0a8"
     ]
-    assert tools.calls == [(call["tool"], call["arguments"]) for call in live["calls"]]
+    expected_calls = [(call["tool"], call["arguments"]) for call in live["calls"]]
+    expected_calls.insert(
+        2,
+        ("get_lineage", {"urn": TARGET_URN, "upstream": False, "max_hops": 3}),
+    )
+    assert tools.calls == expected_calls
     assert live["full_urn_history_miss"] == {
         "arguments": {"query": f"LineageGuard {TARGET_URN}"},
         "response": {
@@ -422,3 +428,117 @@ async def test_rename_and_drop_accept_absent_or_empty_optional_schema_field_evid
     evidence = await McpDataHubGateway(RecordingTools(responses)).collect_evidence(TARGET_URN, change)
 
     assert evidence.target_field_type is None
+
+
+def hero_graph_responses() -> dict[str, dict | list[dict]]:
+    dataset_urns = [
+        f"urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.analytics.asset_{index},PROD)"
+        for index in range(12)
+    ]
+    dashboard_urns = [
+        "urn:li:dashboard:(looker,northstar.executive_revenue)",
+        "urn:li:dashboard:(looker,northstar.customer_insights)",
+    ]
+    model_urn = "urn:li:mlModel:(urn:li:dataPlatform:mlflow,northstar.customer-segmentation,PROD)"
+    field_only_urn = "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.analytics.field_only,PROD)"
+    unfiltered = [
+        *({"urn": urn, "entityType": "dataset", "hop": 1} for urn in dataset_urns),
+        *({"urn": urn, "entityType": "dashboard", "hop": 2} for urn in dashboard_urns),
+        {"urn": model_urn, "entityType": "mlModel", "hop": 3},
+    ]
+    entities = [
+        {
+            "urn": TARGET_URN,
+            "properties": {"name": "orders"},
+            "schemaMetadata": {"name": "northstar.commerce.orders"},
+        },
+        *(
+            {
+                "urn": urn,
+                "entityType": "dataset",
+                "properties": {"name": f"asset_{index}"},
+                "ownership": {
+                    "owners": [
+                        {
+                            "owner": {
+                                "urn": "urn:li:corpGroup:revenue-operations",
+                                "properties": {"displayName": "Revenue Operations"},
+                            }
+                        }
+                    ]
+                },
+            }
+            for index, urn in enumerate(dataset_urns)
+        ),
+        *(
+            {
+                "urn": urn,
+                "entityType": "dashboard",
+                "properties": {"name": urn.rsplit(",", 1)[-1].rstrip(")")},
+            }
+            for urn in dashboard_urns
+        ),
+        {
+            "urn": model_urn,
+            "entityType": "mlModel",
+            "properties": {"name": "customer-segmentation"},
+        },
+    ]
+    return {
+        "get_lineage": [
+            {"lineage": unfiltered},
+            {
+                "lineage": [
+                    {**unfiltered[0], "lineageColumns": ["order_total"]},
+                    {"urn": field_only_urn, "entityType": "dataset", "hop": 1, "lineageColumns": ["order_total"]},
+                ]
+            },
+        ],
+        "get_entities": {"entities": entities},
+        "list_schema_fields": {
+            "fields": [
+                {"fieldPath": "order_total", "nativeDataType": "numeric(12,2)"}
+            ]
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_collect_evidence_uses_full_graph_for_blast_radius_and_filtered_graph_for_provenance() -> None:
+    tools = RecordingTools(hero_graph_responses())
+
+    evidence = await McpDataHubGateway(tools).collect_evidence(TARGET_URN, change_type_orders())
+
+    assert [arguments for name, arguments in tools.calls if name == "get_lineage"] == [
+        {"urn": TARGET_URN, "upstream": False, "max_hops": 3},
+        {"urn": TARGET_URN, "upstream": False, "max_hops": 3, "column": "order_total"},
+    ]
+    assert evidence.downstream_count == 15
+    assert evidence.dashboard_count == 2
+    assert evidence.ml_asset_count == 1
+    first_asset = next(asset for asset in evidence.affected_assets if asset.name == "asset_0")
+    assert first_asset.owner_names == ["Revenue Operations"]
+    assert first_asset.matched_field == "order_total"
+    assert all("field_only" not in asset.urn for asset in evidence.affected_assets)
+
+
+@pytest.mark.asyncio
+async def test_add_column_uses_only_full_graph_lineage() -> None:
+    responses = hero_graph_responses()
+    responses["get_lineage"] = responses["get_lineage"][0]  # type: ignore[index]
+    tools = RecordingTools(responses)
+    change = MigrationChange(
+        kind=ChangeKind.ADD_COLUMN,
+        table=TableRef(database="northstar", schema="commerce", name="orders"),
+        column="delivery_note",
+        new_type="text",
+        nullable=True,
+        source_sql="ALTER TABLE commerce.orders ADD COLUMN delivery_note text",
+    )
+
+    evidence = await McpDataHubGateway(tools).collect_evidence(TARGET_URN, change)
+
+    assert evidence.downstream_count == 15
+    assert [arguments for name, arguments in tools.calls if name == "get_lineage"] == [
+        {"urn": TARGET_URN, "upstream": False, "max_hops": 3}
+    ]
