@@ -1,8 +1,7 @@
 {
   "search": {
     "searchResults": [
-      {"entity": {"urn": "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.commerce.orders,PROD)", "name": "orders", "platform": "postgres", "database": "northstar", "qualifiedName": "northstar.commerce.orders"}},
-      {"entity": {"urn": "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.archive.orders,PROD)", "name": "orders", "platform": "postgres", "database": "northstar", "qualifiedName": "northstar.archive.orders"}}
+      {"entity": {"urn": "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.commerce.orders,PROD)", "name": "orders", "platform": "postgres", "database": "northstar", "qualifiedName": "northstar.commerce.orders"}}
     ]
   },
   "get_lineage": {"downstreams": {"searchResults": [
@@ -11,7 +10,7 @@
     {"entity": {"urn": "urn:li:mlModel:(mlflow,northstar.churn_predictor)", "name": "Churn Predictor", "entityType": "mlModel", "ownerNames": ["Machine Learning"]}, "degree": 2}
   ]}},
   "get_entities": {"result": [
-    {"urn": "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.commerce.orders,PROD)", "name": "northstar.commerce.orders", "entityType": "dataset", "relatedDocuments": {"documents": [{"urn": "urn:li:document:lineageguard-assessment-1"}]}},
+    {"urn": "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.commerce.orders,PROD)", "name": "northstar.commerce.orders", "entityType": "dataset", "schemaMetadata": {"name": "northstar.commerce.orders"}, "relatedDocuments": {"documents": [{"urn": "urn:li:document:lineageguard-assessment-1"}]}},
     {"urn": "urn:li:dataset:(urn:li:dataPlatform:dbt,northstar.analytics.order_facts,PROD)", "name": "order_facts", "entityType": "dataset"},
     {"urn": "urn:li:dashboard:(looker,northstar.executive_revenue)", "name": "Executive Revenue Dashboard", "entityType": "dashboard"},
     {"urn": "urn:li:mlModel:(mlflow,northstar.churn_predictor)", "name": "Churn Predictor", "entityType": "mlModel"}

@@ -3,7 +3,7 @@
     "server": "mcp-server-datahub@0.6.0",
     "datahubCore": "1.6.0",
     "gmsUrl": "http://localhost:8080",
-    "capturedAt": "2026-07-18",
+    "capturedAt": "2026-07-18/19",
     "method": "official stdio MCP list_tools() against local GMS; no credentials supplied",
     "freshCatalog": {
       "flags": {
@@ -32,6 +32,21 @@
       "seedDocumentTitle": "LineageGuard MCP schema capture 2026-07-18",
       "refreshAttempts": 1,
       "documentSearchAdvertised": true
+    },
+    "northstarPayloadGrounding": {
+      "capturedAgainst": "DataHub Core 1.6.0 with mcp-server-datahub@0.6.0 and acryl-datahub==1.6.0",
+      "trackedFixture": "services/api/tests/fixtures/mcp/northstar_live_mcp.json",
+      "realEvidence": [
+        "searchResults entity URN/display name",
+        "get_entities result schemaMetadata.name, ownership, Critical tag, and relatedDocuments",
+        "list_schema_fields fields nativeDataType",
+        "downstreams.searchResults degree and lineageColumns",
+        "search_documents searchResults document wrapper"
+      ],
+      "limitations": [
+        "Core MCP reads did not expose assertion/check names; quality_checks remain empty rather than invented.",
+        "Critical tag context is not exposed; only urn:li:tag:Critical is used."
+      ]
     }
   },
   "coreReads": {

@@ -82,13 +82,18 @@ def mcp_service(lineage: str, fields: str = "orders_fields.json") -> AnalysisOrc
     def read(name: str) -> dict:
         return json.loads((MCP_FIXTURES / name).read_text(encoding="utf-8"))
 
+    search = read("search_orders.json")
+    search["entities"] = [item for item in search["entities"] if item["urn"] == ORDERS_URN]
+    entities = read("orders_entity.json")
+    entities["entities"][0]["schemaMetadata"] = {"name": "northstar.commerce.orders"}
+
     return AnalysisOrchestrator(
         McpDataHubGateway(
             McpFixtureTools(
                 {
-                    "search": read("search_orders.json"),
+                    "search": search,
                     "get_lineage": read(lineage),
-                    "get_entities": read("orders_entity.json"),
+                    "get_entities": entities,
                     "list_schema_fields": read(fields),
                     "search_documents": read("orders_history.json"),
                 }

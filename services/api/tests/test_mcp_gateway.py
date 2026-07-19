@@ -59,7 +59,29 @@ def recorded_payloads(*, lineage: str, fields: str = "orders_fields.json") -> di
 
 @pytest.mark.asyncio
 async def test_search_preserves_database_exactness_and_deterministic_order() -> None:
-    gateway = McpDataHubGateway(RecordingTools({"search": payload("search_orders.json")}))
+    gateway = McpDataHubGateway(
+        RecordingTools(
+            {
+                "search": payload("search_orders.json"),
+                "get_entities": {
+                    "entities": [
+                        {
+                            "urn": TARGET_URN,
+                            "name": "orders",
+                            "platform": "postgres",
+                            "schemaMetadata": {"name": "northstar.commerce.orders"},
+                        },
+                        {
+                            "urn": "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.archive.orders,PROD)",
+                            "name": "orders",
+                            "platform": "postgres",
+                            "schemaMetadata": {"name": "northstar.archive.orders"},
+                        },
+                    ]
+                },
+            }
+        )
+    )
 
     ambiguous = await gateway.search_assets(TableRef(name="orders"))
     exact = await gateway.search_assets(
@@ -77,14 +99,10 @@ async def test_search_preserves_database_exactness_and_deterministic_order() -> 
     assert exact[0].qualified_name == "northstar.commerce.orders"
     assert exact[0].exact_match is True
     assert gateway.tools.calls == [
-        (
-            "search",
-            {"query": "/q orders", "filter": "platform = postgres AND entity_type = dataset"},
-        ),
-        (
-            "search",
-            {"query": "/q orders", "filter": "platform = postgres AND entity_type = dataset"},
-        ),
+        ("search", {"query": "/q orders", "filter": "platform = postgres AND entity_type = dataset"}),
+        ("get_entities", {"urns": ["urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.archive.orders,PROD)", TARGET_URN]}),
+        ("search", {"query": "/q orders", "filter": "platform = postgres AND entity_type = dataset"}),
+        ("get_entities", {"urns": ["urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.archive.orders,PROD)", TARGET_URN]}),
     ]
 
 
@@ -131,7 +149,7 @@ async def test_collect_evidence_canonicalizes_and_preserves_phase_one_provenance
     )
     assert evidence.prior_warning_count == len(evidence.prior_assessment_urns)
     assert evidence.prior_assessment_urns == ["urn:li:document:lineageguard-assessment-1"]
-    assert ("get_lineage", {"urn": TARGET_URN, "upstream": False, "max_hops": 3}) in gateway.tools.calls
+    assert ("get_lineage", {"urn": TARGET_URN, "upstream": False, "max_hops": 3, "column": "order_total"}) in gateway.tools.calls
     assert ("get_entities", {"urns": [TARGET_URN, *sorted(asset.urn for asset in evidence.affected_assets)]}) in gateway.tools.calls
     assert ("search_documents", {"query": f"LineageGuard {TARGET_URN}"}) in gateway.tools.calls
 
@@ -229,6 +247,36 @@ async def test_decodes_recorded_v060_structured_response_wrappers() -> None:
 
 
 @pytest.mark.asyncio
+async def test_live_core_v160_mcp_v060_payloads_preserve_real_northstar_evidence() -> None:
+    live = payload("northstar_live_mcp.json")
+    tools = RecordingTools(live["responses"])
+    gateway = McpDataHubGateway(tools)
+
+    candidates = await gateway.search_assets(
+        TableRef(database="northstar", schema="commerce", name="orders")
+    )
+    evidence = await gateway.collect_evidence(TARGET_URN, change_type_orders())
+
+    assert [candidate.qualified_name for candidate in candidates] == ["northstar.commerce.orders"]
+    assert candidates[0].exact_match is True
+    assert [asset.urn for asset in evidence.affected_assets] == [
+        "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.analytics.order_facts,PROD)",
+        "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.analytics.order_metrics,PROD)",
+    ]
+    assert evidence.affected_assets[0].owner_names == ["analytics-engineering"]
+    assert evidence.affected_assets[0].critical is True
+    assert all(asset.matched_field == "order_total" for asset in evidence.affected_assets)
+    assert all(asset.quality_checks == [] for asset in evidence.affected_assets)
+    assert evidence.quality_coverage == 0
+    assert evidence.target_name == "northstar.commerce.orders"
+    assert evidence.prior_assessment_urns == [
+        "urn:li:document:shared-f6098f0e-ba26-408b-bb0c-2163cfddf0a8"
+    ]
+    assert ("get_lineage", live["calls"]["get_lineage"]) in tools.calls
+    assert ("list_schema_fields", live["calls"]["list_schema_fields"]) in tools.calls
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("tool", "invalid_payload"),
     [
@@ -256,7 +304,7 @@ async def test_malformed_required_response_containers_fail_closed(
 @pytest.mark.asyncio
 async def test_malformed_search_candidate_identity_fails_closed() -> None:
     gateway = McpDataHubGateway(
-        RecordingTools({"search": {"entities": [{"urn": "urn:missing-identity"}]}})
+        RecordingTools({"search": {"entities": [{"urn": "urn:li:dataset:missing-identity"}]}, "get_entities": {"entities": [{"urn": "urn:li:dataset:missing-identity"}]}})
     )
 
     with pytest.raises(IntegrationUnavailableError, match="candidate identity"):

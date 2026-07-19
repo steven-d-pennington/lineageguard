@@ -39,11 +39,21 @@ class McpDataHubGateway:
                 "filter": "platform = postgres AND entity_type = dataset",
             },
         )
+        search_items = _search_items(payload)
+        dataset_urns = sorted(
+            _required_text(item, "urn", "search result")
+            for item in search_items
+            if _required_text(item, "urn", "search result").startswith("urn:li:dataset:")
+        )
+        details = _entities_by_urn(
+            await self._call("get_entities", {"urns": dataset_urns})
+        ) if dataset_urns else {}
         candidates = [
             candidate
-            for item in _search_items(payload)
+            for item in search_items
+            if (urn := _required_text(item, "urn", "search result")).startswith("urn:li:dataset:")
             if _candidate_matches_table(
-                candidate := _candidate_from_search_result(item), table
+                candidate := _candidate_from_search_result(item, _require_entity(details, urn)), table
             )
         ]
         exact_match = (
@@ -54,9 +64,10 @@ class McpDataHubGateway:
         )
 
     async def collect_evidence(self, urn: str, change: MigrationChange) -> EvidenceBundle:
-        lineage = await self._call(
-            "get_lineage", {"urn": urn, "upstream": False, "max_hops": 3}
-        )
+        lineage_arguments: dict[str, object] = {"urn": urn, "upstream": False, "max_hops": 3}
+        if change.kind is not ChangeKind.ADD_COLUMN:
+            lineage_arguments["column"] = change.column
+        lineage = await self._call("get_lineage", lineage_arguments)
         raw_descendants = _lineage_items(lineage)
         entity_urns = sorted({_required_text(item, "urn", "lineage entity") for item in raw_descendants})
         entities = await self._call("get_entities", {"urns": [urn, *entity_urns]})
@@ -143,7 +154,14 @@ def _lineage_items(payload: Mapping[str, object]) -> list[Mapping[str, object]]:
             item = dict(entity)
             if "degree" in result:
                 item["hop"] = result["degree"]
-            for key in ("ownerNames", "owner_names", "qualityChecks", "quality_checks", "critical"):
+            for key in (
+                "ownerNames",
+                "owner_names",
+                "qualityChecks",
+                "quality_checks",
+                "critical",
+                "lineageColumns",
+            ):
                 if key in result:
                     item[key] = result[key]
             items.append(item)
@@ -189,12 +207,24 @@ def _search_result_entities(value: object, container_name: str) -> list[Mapping[
     return entities
 
 
-def _candidate_from_search_result(item: Mapping[str, object]) -> AssetCandidate:
+def _candidate_from_search_result(
+    item: Mapping[str, object], entity: Mapping[str, object]
+) -> AssetCandidate:
     urn = _text(item, "urn")
     properties = item.get("properties")
     name = _text(item, "name") or (_text(properties, "name") if isinstance(properties, Mapping) else None)
-    platform = _text(item, "platform") or _platform_from_urn(urn)
-    qualified_name = _text(item, "qualifiedName", "qualified_name")
+    platform_value = item.get("platform")
+    entity_platform = entity.get("platform")
+    platform = (
+        _text(item, "platform")
+        or (_text(platform_value, "name") if isinstance(platform_value, Mapping) else None)
+        or (_text(entity_platform, "name") if isinstance(entity_platform, Mapping) else None)
+        or _platform_from_urn(urn)
+    )
+    schema_metadata = entity.get("schemaMetadata")
+    qualified_name = _text(item, "qualifiedName", "qualified_name") or (
+        _text(schema_metadata, "name") if isinstance(schema_metadata, Mapping) else None
+    )
     database = _text(item, "database")
     if qualified_name is None and database is not None:
         schema = _text(item, "schema", "schemaName")
@@ -247,19 +277,20 @@ def _require_entity(
 def _asset_ref_from_mcp(raw: Mapping[str, object], entity: Mapping[str, object]) -> AssetRef:
     urn = _required_text(raw, "urn", "lineage entity")
     name = _text(raw, "name") or _entity_name(entity)
-    entity_type = _normalize_entity_type(_text(raw, "entityType", "entity_type") or _text(entity, "entityType", "entity_type") or _entity_type_from_urn(urn))
+    entity_type = _normalize_entity_type(_text(raw, "entityType", "entity_type", "type") or _text(entity, "entityType", "entity_type", "type") or _entity_type_from_urn(urn))
     hop = _integer(raw.get("hop", raw.get("hops", 0)), "lineage hop")
     return AssetRef(
         urn=urn,
         name=name,
         entity_type=entity_type,
         hop=hop,
-        owner_names=_text_list(raw, "ownerNames", "owner_names")
-        or _text_list(entity, "ownerNames", "owner_names"),
+        owner_names=_owner_names(raw) or _owner_names(entity),
         quality_checks=_text_list(raw, "qualityChecks", "quality_checks")
         or _text_list(entity, "qualityChecks", "quality_checks"),
-        critical=_boolean(raw.get("critical", entity.get("critical", False))),
-        matched_field=_text(raw, "matchedField", "matched_field"),
+        critical=_boolean(raw.get("critical", entity.get("critical", False)))
+        or _has_critical_tag(raw)
+        or _has_critical_tag(entity),
+        matched_field=_text(raw, "matchedField", "matched_field") or _matched_lineage_field(raw),
     )
 
 
@@ -409,7 +440,10 @@ def _boolean(value: object) -> bool:
 
 
 def _entity_name(entity: Mapping[str, object]) -> str:
-    name = _text(entity, "name", "qualifiedName", "qualified_name")
+    schema_metadata = entity.get("schemaMetadata")
+    name = (
+        _text(schema_metadata, "name") if isinstance(schema_metadata, Mapping) else None
+    ) or _text(entity, "name", "qualifiedName", "qualified_name")
     if name is None:
         raise IntegrationUnavailableError("DataHub MCP entity is missing a stable name.")
     return name
@@ -427,3 +461,46 @@ def _platform_from_urn(urn: str | None) -> str | None:
     if marker not in urn:
         return None
     return urn.split(marker, 1)[1].split(",", 1)[0].rstrip(")") or None
+
+
+def _owner_names(item: Mapping[str, object]) -> list[str]:
+    direct = _text_list(item, "ownerNames", "owner_names")
+    if direct:
+        return direct
+    ownership = item.get("ownership")
+    if not isinstance(ownership, Mapping):
+        return []
+    owners = ownership.get("owners")
+    if not isinstance(owners, list):
+        return []
+    names = [
+        _text(owner, "name")
+        for entry in owners
+        if isinstance(entry, Mapping)
+        if isinstance(owner := entry.get("owner"), Mapping)
+    ]
+    return sorted({name for name in names if name is not None})
+
+
+def _has_critical_tag(item: Mapping[str, object]) -> bool:
+    tags = item.get("tags")
+    if not isinstance(tags, Mapping) or not isinstance(tag_entries := tags.get("tags"), list):
+        return False
+    return any(
+        isinstance(entry, Mapping)
+        and isinstance(tag := entry.get("tag"), Mapping)
+        and _text(tag, "urn") == "urn:li:tag:Critical"
+        for entry in tag_entries
+    )
+
+
+def _matched_lineage_field(item: Mapping[str, object]) -> str | None:
+    values = item.get("lineageColumns")
+    if not isinstance(values, list):
+        return None
+    fields = sorted({value.strip() for value in values if isinstance(value, str) and value.strip()})
+    if len(fields) == 1:
+        return fields[0]
+    if len(fields) > 1:
+        raise IntegrationUnavailableError("DataHub MCP lineage field evidence is contradictory.")
+    return None
