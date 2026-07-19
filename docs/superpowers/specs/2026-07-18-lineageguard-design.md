@@ -1,8 +1,8 @@
 # LineageGuard Design Specification
 
-**Date:** 2026-07-18  
-**Status:** Approved in conversation; awaiting review of this written specification  
-**Working title:** LineageGuard  
+**Date:** 2026-07-18
+**Status:** Approved by the user on 2026-07-18
+**Working title:** LineageGuard
 **Tagline:** Know what your database change will break before you deploy it.
 
 ## 1. Product Summary

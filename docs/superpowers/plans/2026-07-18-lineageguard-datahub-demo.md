@@ -1,0 +1,778 @@
+# LineageGuard DataHub and Northstar Demo Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Replace fixture analysis with the official DataHub MCP Server, create the Northstar Commerce metadata graph in open-source DataHub, and implement reviewed document and risk-metadata write-back plus history retrieval.
+
+**Architecture:** A small MCP client adapter starts the official self-hosted `mcp-server-datahub` process through `uvx`, discovers its tools, and maps tool results into the Phase 1 `DataHubGateway` contract. Northstar's source data runs in PostgreSQL, dbt creates transformation metadata, and the DataHub Python SDK adds dashboard, ML, ownership, quality, and lineage context that is awkward to manufacture through external products.
+
+**Tech Stack:** DataHub Core 1.6.x, DataHub MCP Server 0.6.x, Docker Desktop, PostgreSQL 17, dbt-core/dbt-postgres, DataHub Python SDK, Python MCP SDK, pytest
+
+## Global Constraints
+
+- Complete the Analysis Core plan before this plan.
+- Use open-source DataHub and the official DataHub MCP Server as the live metadata path.
+- Allocate at least 2 CPUs, 8 GB RAM, 2 GB swap, and 13 GB disk to Docker, matching the current DataHub quickstart guidance.
+- Set `TOOLS_IS_MUTATION_ENABLED=true` only for the MCP process used by LineageGuard.
+- Never commit DataHub tokens, database passwords, `.env` files, or generated dbt target artifacts.
+- Preserve the Phase 1 `DataHubGateway` public method signatures.
+- Read and write failures must remain distinguishable; no fixture fallback is allowed when `gateway_mode=mcp`.
+- Publishing requires an explicit API request after review and returns per-mutation results.
+- Use the DataHub MCP server's `save_document` for durable assessments and `add_structured_properties` for the three committed LineageGuard property definitions.
+- Run live integration tests separately from unit tests and mark them `integration`.
+
+---
+
+## File Structure
+
+```text
+services/api/
+  pyproject.toml
+  src/lineageguard_api/
+    mcp_client.py                       MCP stdio session and tool invocation
+    mcp_gateway.py                      Live DataHubGateway mapping
+    publication.py                      Assessment document rendering and mutation plan
+    assessment_repository.py            Draft storage and publish integrity checks
+    routes/assessments.py               Publish and history endpoints
+  tests/
+    fixtures/mcp/                       Recorded MCP tool payloads
+    test_mcp_gateway.py                 Tool call and normalization tests
+    test_publication.py                 Preview, publish, and partial-failure tests
+    integration/test_datahub_live.py    Live open-source DataHub contract
+demo/
+  compose.yaml                          Northstar PostgreSQL service
+  .env.example                          Non-secret demo defaults
+  postgres/init.sql                     Source schemas and deterministic seed data
+  dbt/dbt_project.yml                   Northstar transformation project
+  dbt/profiles.example.yml              Local PostgreSQL profile template
+  dbt/models/staging/stg_orders.sql
+  dbt/models/marts/daily_revenue.sql
+  dbt/models/marts/customer_lifetime_value.sql
+  dbt/models/schema.yml                  Model descriptions, fields, and tests
+  datahub/postgres.yml                   PostgreSQL ingestion recipe
+  datahub/dbt.yml                        dbt artifact ingestion recipe
+  datahub/structured_properties.yml      Latest risk/date/assessment property definitions
+  datahub/seed_context.py                Dashboard, ML, ownership, and extra lineage seed
+scripts/
+  check-datahub-prereqs.ps1              Safe readiness checks
+  start-datahub.ps1                      Start Core and verify GMS/UI
+  load-northstar.ps1                     Start Postgres, build dbt, ingest, enrich
+  verify-northstar.ps1                   MCP-based graph assertions
+```
+
+### Task 1: Add an MCP tool client and verify tool discovery
+
+**Files:**
+- Modify: `services/api/pyproject.toml`
+- Create: `services/api/src/lineageguard_api/mcp_client.py`
+- Create: `services/api/tests/test_mcp_client.py`
+- Modify: `services/api/.env.example`
+
+**Interfaces:**
+- Consumes: `McpProcessConfig(command, args, env)`.
+- Produces: `McpToolClient.list_tools() -> set[str]`; `call(name: str, arguments: dict[str, object]) -> dict[str, object]`.
+
+- [ ] **Step 1: Add the MCP dependency and failing client test**
+
+Add `"mcp>=1.12,<2"` to runtime dependencies.
+
+```python
+# services/api/tests/test_mcp_client.py
+import pytest
+
+from lineageguard_api.mcp_client import McpProcessConfig, McpToolClient
+
+
+def test_config_requires_gms_url() -> None:
+    with pytest.raises(ValueError, match="DATAHUB_GMS_URL"):
+        McpProcessConfig(command="uvx", args=["mcp-server-datahub@0.6.0"], env={})
+
+
+def test_required_tool_set_is_explicit() -> None:
+    assert McpToolClient.REQUIRED_TOOLS == {
+        "search", "get_entities", "list_schema_fields", "get_lineage",
+        "search_documents", "save_document", "add_structured_properties",
+    }
+```
+
+- [ ] **Step 2: Run the tests and verify failure**
+
+Run: `uv run pytest tests/test_mcp_client.py -v`
+
+Expected: import failure for `mcp_client`.
+
+- [ ] **Step 3: Implement an isolated stdio MCP client**
+
+```python
+# services/api/src/lineageguard_api/mcp_client.py
+from dataclasses import dataclass
+from typing import Any
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+
+@dataclass(frozen=True)
+class McpProcessConfig:
+    command: str
+    args: list[str]
+    env: dict[str, str]
+
+    def __post_init__(self) -> None:
+        if not self.env.get("DATAHUB_GMS_URL"):
+            raise ValueError("DATAHUB_GMS_URL is required")
+
+
+class McpToolClient:
+    REQUIRED_TOOLS = {"search", "get_entities", "list_schema_fields", "get_lineage", "search_documents", "save_document", "add_structured_properties"}
+
+    def __init__(self, config: McpProcessConfig) -> None:
+        self.config = config
+
+    async def list_tools(self) -> set[str]:
+        params = StdioServerParameters(command=self.config.command, args=self.config.args, env=self.config.env)
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                result = await session.list_tools()
+                return {tool.name for tool in result.tools}
+
+    async def call(self, name: str, arguments: dict[str, object]) -> dict[str, Any]:
+        params = StdioServerParameters(command=self.config.command, args=self.config.args, env=self.config.env)
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                result = await session.call_tool(name, arguments)
+                if result.isError:
+                    message = " ".join(block.text for block in result.content if hasattr(block, "text"))
+                    raise RuntimeError(f"DataHub MCP tool {name} failed: {message}")
+                if result.structuredContent is not None:
+                    return dict(result.structuredContent)
+                return {"content": [block.text for block in result.content if hasattr(block, "text")]}
+```
+
+- [ ] **Step 4: Document the self-hosted MCP process configuration**
+
+```dotenv
+LINEAGEGUARD_GATEWAY_MODE=mcp
+DATAHUB_GMS_URL=http://localhost:8080
+DATAHUB_GMS_TOKEN=
+DATAHUB_MCP_COMMAND=uvx
+DATAHUB_MCP_PACKAGE=mcp-server-datahub@0.6.0
+TOOLS_IS_MUTATION_ENABLED=true
+SAVE_DOCUMENT_PARENT_TITLE=LineageGuard Assessments
+```
+
+- [ ] **Step 5: Run unit verification and commit**
+
+Run: `uv run pytest tests/test_mcp_client.py -v && uv run ruff check src tests`
+
+Expected: tests pass without starting a live MCP server.
+
+```powershell
+git add services/api
+git commit -m "feat: add DataHub MCP tool client"
+```
+
+### Task 2: Map DataHub search and lineage tools into the gateway
+
+**Files:**
+- Create: `services/api/src/lineageguard_api/mcp_gateway.py`
+- Create: `services/api/tests/fixtures/mcp/search_orders.json`
+- Create: `services/api/tests/fixtures/mcp/orders_entity.json`
+- Create: `services/api/tests/fixtures/mcp/orders_lineage.json`
+- Create: `services/api/tests/fixtures/mcp/orders_fields.json`
+- Create: `services/api/tests/test_mcp_gateway.py`
+- Modify: `services/api/src/lineageguard_api/app.py`
+- Modify: `services/api/src/lineageguard_api/settings.py`
+
+**Interfaces:**
+- Consumes: `McpToolClient` and Phase 1 gateway calls.
+- Produces: `McpDataHubGateway.search_assets` and `collect_evidence` with the exact Phase 1 contracts.
+
+- [ ] **Step 1: Write failing gateway tests with a recording tool caller**
+
+```python
+# services/api/tests/test_mcp_gateway.py
+import pytest
+
+from lineageguard_api.domain import ChangeKind, MigrationChange, TableRef
+from lineageguard_api.mcp_gateway import McpDataHubGateway
+
+
+class RecordingTools:
+    def __init__(self, responses: dict[str, dict]) -> None:
+        self.responses = responses
+        self.calls: list[tuple[str, dict]] = []
+
+    async def call(self, name: str, arguments: dict) -> dict:
+        self.calls.append((name, arguments))
+        return self.responses[name]
+
+
+@pytest.mark.asyncio
+async def test_search_uses_structured_query_and_preserves_urn() -> None:
+    tools = RecordingTools({"search": {"entities": [{"urn": "urn:orders", "name": "orders", "type": "DATASET", "platform": "postgres", "qualifiedName": "northstar.commerce.orders"}]}})
+    result = await McpDataHubGateway(tools).search_assets(TableRef(schema="commerce", name="orders"))
+
+    assert result[0].urn == "urn:orders"
+    assert tools.calls == [("search", {"query": "/q orders AND platform:postgres", "entity_types": ["dataset"]})]
+```
+
+- [ ] **Step 2: Run the test and verify failure**
+
+Run: `uv run pytest tests/test_mcp_gateway.py -v`
+
+Expected: import failure for `mcp_gateway`.
+
+- [ ] **Step 3: Implement search, entity, field, lineage, and history collection**
+
+`McpDataHubGateway` must call:
+
+1. `search` using the table name and optional platform filter.
+2. `get_entities` for the selected target and lineage entities.
+3. `list_schema_fields` for the target field.
+4. `get_lineage` with downstream direction and three hops.
+5. `search_documents` for `LineageGuard` plus the target URN.
+
+```python
+# services/api/src/lineageguard_api/mcp_gateway.py
+from lineageguard_api.domain import AssetCandidate, AssetRef, EvidenceBundle, MigrationChange, TableRef
+
+
+class McpDataHubGateway:
+    def __init__(self, tools) -> None:
+        self.tools = tools
+
+    async def search_assets(self, table: TableRef) -> list[AssetCandidate]:
+        query = f"/q {table.name} AND platform:postgres"
+        payload = await self.tools.call("search", {"query": query, "entity_types": ["dataset"]})
+        candidates = []
+        for item in payload.get("entities", payload.get("searchResults", [])):
+            qualified = item.get("qualifiedName", item.get("name", ""))
+            schema_match = table.schema_name is None or f".{table.schema_name}." in f".{qualified}."
+            candidates.append(AssetCandidate(urn=item["urn"], name=item.get("name", qualified.rsplit(".", 1)[-1]), platform=item.get("platform", "postgres"), qualified_name=qualified, exact_match=schema_match and qualified.endswith(f".{table.name}")))
+        return sorted(candidates, key=lambda item: (not item.exact_match, item.qualified_name))
+
+    async def collect_evidence(self, urn: str, change: MigrationChange) -> EvidenceBundle:
+        fields = await self.tools.call("list_schema_fields", {"urn": urn, "query": change.column})
+        lineage = await self.tools.call("get_lineage", {"urn": urn, "direction": "downstream", "max_hops": 3})
+        raw_assets = lineage.get("entities", lineage.get("lineage", []))
+        entity_urns = [item["urn"] for item in raw_assets]
+        entities = await self.tools.call("get_entities", {"urns": [urn, *entity_urns]})
+        history = await self.tools.call("search_documents", {"query": f"LineageGuard {urn}"})
+        details = {item["urn"]: item for item in entities.get("entities", [])}
+        assets = [AssetRef(urn=item["urn"], name=details.get(item["urn"], item).get("name", item["urn"]), entity_type=details.get(item["urn"], item).get("type", "dataset"), hop=item.get("degree", item.get("hop", 1)), owner_names=[owner.get("name", owner.get("urn", "")) for owner in details.get(item["urn"], {}).get("owners", [])], critical=details.get(item["urn"], {}).get("criticality") in {"HIGH", "CRITICAL"}, matched_field=change.column if item.get("columnLineage") else None) for item in raw_assets]
+        owned = sum(bool(asset.owner_names) for asset in assets)
+        quality = sum(bool(details.get(asset.urn, {}).get("assertions")) for asset in assets)
+        return EvidenceBundle(target_urn=urn, target_name=details.get(urn, {}).get("name", urn), affected_assets=assets, downstream_count=len(assets), dashboard_count=sum(asset.entity_type.lower() == "dashboard" for asset in assets), ml_asset_count=sum(asset.entity_type.lower() in {"mlmodel", "ml_model"} for asset in assets), critical_count=sum(asset.critical for asset in assets), owner_coverage=owned / len(assets) if assets else 0, quality_coverage=quality / len(assets) if assets else 0, field_lineage_available=bool(fields.get("fields")) and any(asset.matched_field for asset in assets), prior_warning_count=len(history.get("documents", [])), unknowns=[] if assets else ["DataHub returned no downstream lineage."])
+```
+
+- [ ] **Step 4: Capture real tool schemas before locking fixture payloads**
+
+Run the MCP server's `list_tools()` against the local instance, save the JSON schemas for the seven required tools under `docs/research/datahub-mcp-tool-schemas.json`, and adjust only adapter-private request/response keys to match v0.6.0. Keep all Phase 1 domain contracts and tests unchanged.
+
+Expected: the saved file names every required tool; the adapter's recorded fixtures mirror actual tool responses with URNs anonymized only where secrets could appear.
+
+- [ ] **Step 5: Switch application construction by gateway mode**
+
+Extend `Settings` with `datahub_gms_url`, `datahub_gms_token`, `datahub_mcp_command`, and `datahub_mcp_package`. In `create_app()`, construct `McpToolClient` and `McpDataHubGateway` only when `gateway_mode == "mcp"`; retain `FixtureDataHubGateway` for explicit demo-fixture mode.
+
+- [ ] **Step 6: Run unit tests and commit**
+
+Run: `uv run pytest tests/test_mcp_gateway.py -v && uv run pytest -q`
+
+Expected: all tests pass without network access.
+
+```powershell
+git add services/api docs/research/datahub-mcp-tool-schemas.json
+git commit -m "feat: read DataHub context through MCP"
+```
+
+### Task 3: Build the Northstar PostgreSQL and dbt data estate
+
+**Files:**
+- Create: `demo/compose.yaml`
+- Create: `demo/.env.example`
+- Create: `demo/postgres/init.sql`
+- Create: `demo/dbt/dbt_project.yml`
+- Create: `demo/dbt/profiles.example.yml`
+- Create: `demo/dbt/models/staging/stg_orders.sql`
+- Create: `demo/dbt/models/marts/daily_revenue.sql`
+- Create: `demo/dbt/models/marts/customer_lifetime_value.sql`
+- Create: `demo/dbt/models/schema.yml`
+- Create: `demo/tests/test_seed.sql`
+
+**Interfaces:**
+- Consumes: Docker and local port 5434.
+- Produces: `northstar` PostgreSQL database; dbt manifest/catalog/run-results artifacts; deterministic source and mart row counts.
+
+- [ ] **Step 1: Write the database smoke test before the schema exists**
+
+```sql
+-- demo/tests/test_seed.sql
+DO $$
+BEGIN
+  IF (SELECT count(*) FROM commerce.orders) <> 12 THEN
+    RAISE EXCEPTION 'Expected 12 seeded orders';
+  END IF;
+  IF (SELECT count(*) FROM commerce.customers) <> 6 THEN
+    RAISE EXCEPTION 'Expected 6 seeded customers';
+  END IF;
+END $$;
+```
+
+- [ ] **Step 2: Add the isolated PostgreSQL service and verify the smoke test fails**
+
+```yaml
+# demo/compose.yaml
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: northstar
+      POSTGRES_USER: northstar
+      POSTGRES_PASSWORD: northstar_dev_only
+    ports: ["5434:5432"]
+    volumes:
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/001-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U northstar -d northstar"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+```
+
+Run: `docker compose -f demo/compose.yaml up -d postgres` followed by the smoke SQL through `docker compose exec -T postgres psql`.
+
+Expected: failure because `commerce.orders` does not exist.
+
+- [ ] **Step 3: Create the source schema and deterministic seed**
+
+`init.sql` must create `commerce.customers`, `products`, `orders`, `payments`, and `shipments`; use primary and foreign keys; make `orders.customer_id bigint NOT NULL`; make `orders.order_total numeric(12,2) NOT NULL`; and insert exactly six customers and twelve orders spanning at least three dates. Do not generate random values.
+
+- [ ] **Step 4: Add the three dbt models and tests**
+
+```sql
+-- demo/dbt/models/staging/stg_orders.sql
+select order_id, customer_id, order_total, status, created_at
+from {{ source('commerce', 'orders') }}
+```
+
+```sql
+-- demo/dbt/models/marts/daily_revenue.sql
+select created_at::date as order_date, sum(order_total) as revenue, count(*) as order_count
+from {{ ref('stg_orders') }}
+group by 1
+```
+
+```sql
+-- demo/dbt/models/marts/customer_lifetime_value.sql
+select customer_id, sum(order_total) as lifetime_value, count(*) as order_count
+from {{ ref('stg_orders') }}
+group by 1
+```
+
+`schema.yml` must declare the `commerce.orders` source, descriptions for `customer_id` and `order_total`, uniqueness/not-null tests for identifiers, and not-null tests for mart metrics.
+
+- [ ] **Step 5: Build and test dbt**
+
+Run from `demo/dbt` with a copied local profile:
+
+```powershell
+uvx --from "dbt-core==1.10.*" --with "dbt-postgres==1.9.*" dbt build --profiles-dir .
+```
+
+Expected: all three models and declared tests pass; `target/manifest.json`, `catalog.json`, and `run_results.json` exist.
+
+- [ ] **Step 6: Commit the testable data estate**
+
+```powershell
+git add demo
+git commit -m "feat: add Northstar Commerce demo data estate"
+```
+
+### Task 4: Ingest and enrich Northstar metadata in DataHub
+
+**Files:**
+- Create: `demo/datahub/postgres.yml`
+- Create: `demo/datahub/dbt.yml`
+- Create: `demo/datahub/seed_context.py`
+- Create: `demo/datahub/structured_properties.yml`
+- Create: `demo/datahub/test_seed_context.py`
+
+**Interfaces:**
+- Consumes: running DataHub GMS, Northstar PostgreSQL, dbt artifacts.
+- Produces: source/model lineage, two dashboards, one ML model, owners, criticality tags, and descriptions visible in DataHub.
+
+- [ ] **Step 1: Write a failing manifest test for exact hero assets**
+
+```python
+# demo/datahub/test_seed_context.py
+from seed_context import build_entities
+
+
+def test_seed_contains_required_business_assets() -> None:
+    entities = build_entities()
+    names = {entity.name for entity in entities}
+
+    assert {"Executive Revenue Dashboard", "Customer Insights Dashboard", "Customer Segmentation Model"} <= names
+    assert sum(entity.kind == "dashboard" for entity in entities) == 2
+    assert sum(entity.kind == "mlModel" for entity in entities) == 1
+```
+
+- [ ] **Step 2: Add ingestion recipes**
+
+```yaml
+# demo/datahub/postgres.yml
+source:
+  type: postgres
+  config:
+    host_port: localhost:5434
+    database: northstar
+    username: northstar
+    password: northstar_dev_only
+    include_tables: true
+    include_views: true
+    schema_pattern:
+      allow: ["commerce", "analytics"]
+sink:
+  type: datahub-rest
+  config:
+    server: http://localhost:8080
+```
+
+```yaml
+# demo/datahub/dbt.yml
+source:
+  type: dbt
+  config:
+    manifest_path: ../dbt/target/manifest.json
+    catalog_path: ../dbt/target/catalog.json
+    run_results_paths: [../dbt/target/run_results.json]
+    target_platform: postgres
+    env: PROD
+sink:
+  type: datahub-rest
+  config:
+    server: http://localhost:8080
+```
+
+Create the three properties before any MCP write attempts:
+
+```yaml
+# demo/datahub/structured_properties.yml
+- id: lineageguard.latestRisk
+  qualified_name: lineageguard.latestRisk
+  type: string
+  cardinality: SINGLE
+  display_name: Latest LineageGuard Risk
+  entity_types: [dataset]
+  allowed_values:
+    - value: low
+    - value: medium
+    - value: high
+    - value: critical
+- id: lineageguard.assessmentDate
+  qualified_name: lineageguard.assessmentDate
+  type: date
+  cardinality: SINGLE
+  display_name: Latest LineageGuard Assessment Date
+  entity_types: [dataset]
+- id: lineageguard.assessmentId
+  qualified_name: lineageguard.assessmentId
+  type: string
+  cardinality: SINGLE
+  display_name: Latest LineageGuard Assessment ID
+  entity_types: [dataset]
+```
+
+The setup must run `datahub properties upsert -f demo/datahub/structured_properties.yml` and verify all three URNs with `datahub properties list --no-details`.
+
+- [ ] **Step 3: Implement entity construction with the current SDK v2**
+
+Use `DataHubClient.from_env()`, `Dashboard`, `Chart`, `MLModelGroup`, and `MLModel`. `build_entities()` must remain pure for tests; `emit()` performs network writes.
+
+```python
+# core of demo/datahub/seed_context.py
+from dataclasses import dataclass
+
+from datahub.sdk import Chart, Dashboard, DataHubClient, Dataset
+from datahub.sdk.mlmodel import MLModel
+from datahub.sdk.mlmodelgroup import MLModelGroup
+
+
+@dataclass(frozen=True)
+class SeedEntity:
+    name: str
+    kind: str
+
+
+def build_entities() -> list[SeedEntity]:
+    return [
+        SeedEntity("Executive Revenue Dashboard", "dashboard"),
+        SeedEntity("Customer Insights Dashboard", "dashboard"),
+        SeedEntity("Customer Segmentation Model", "mlModel"),
+    ]
+
+
+def emit() -> None:
+    client = DataHubClient.from_env()
+    revenue = Dataset(name="northstar.analytics.daily_revenue", platform="postgres")
+    ltv = Dataset(name="northstar.analytics.customer_lifetime_value", platform="postgres")
+    revenue_chart = Chart(name="northstar_revenue", platform="looker", description="Daily Northstar revenue", input_datasets=[revenue.urn])
+    revenue_dashboard = Dashboard(name="executive_revenue", platform="looker", description="Executive Revenue Dashboard", charts=[revenue_chart.urn], input_datasets=[revenue.urn])
+    insights_dashboard = Dashboard(name="customer_insights", platform="looker", description="Customer Insights Dashboard", input_datasets=[ltv.urn])
+    model_group = MLModelGroup(id="northstar-customer-models", name="Northstar Customer Models", platform="mlflow", description="Customer analytics models")
+    model = MLModel(id="customer-segmentation", name="Customer Segmentation Model", platform="mlflow", model_group=model_group.urn, custom_properties={"input_dataset": str(ltv.urn), "business_owner": "Growth Analytics"})
+    for entity in [revenue_chart, revenue_dashboard, insights_dashboard, model_group, model]:
+        client.entities.upsert(entity)
+
+
+if __name__ == "__main__":
+    emit()
+```
+
+Emit governance deterministically with metadata change proposals:
+
+```python
+from datahub.emitter.mce_builder import make_tag_urn, make_user_urn
+from datahub.emitter.mcp import MetadataChangeProposalWrapper
+from datahub.metadata.schema_classes import GlobalTagsClass, OwnershipClass, OwnerClass, OwnershipTypeClass, TagAssociationClass
+
+def emit_governance(emitter, urn: str, owners: list[str], critical: bool) -> None:
+    aspects = [OwnershipClass(owners=[OwnerClass(owner=make_user_urn(owner), type=OwnershipTypeClass.DATAOWNER) for owner in owners])]
+    if critical:
+        aspects.append(GlobalTagsClass(tags=[TagAssociationClass(tag=make_tag_urn("BusinessCritical"))]))
+    for aspect in aspects:
+        emitter.emit(MetadataChangeProposalWrapper(entityUrn=urn, aspect=aspect))
+```
+
+Apply owners to at least six of the seven affected assets and `BusinessCritical` to the Executive Revenue Dashboard. The MCP gateway maps that tag to `AssetRef.critical=True`; the final live test asserts both coverage and criticality.
+
+- [ ] **Step 4: Run ingestion and enrichment**
+
+```powershell
+uvx --from "acryl-datahub[postgres,dbt]>=1.6,<1.7" datahub ingest -c demo/datahub/postgres.yml
+uvx --from "acryl-datahub[postgres,dbt]>=1.6,<1.7" datahub ingest -c demo/datahub/dbt.yml
+uvx --from "acryl-datahub>=1.6,<1.7" datahub properties upsert -f demo/datahub/structured_properties.yml
+$env:DATAHUB_GMS_URL='http://localhost:8080'
+uvx --from "acryl-datahub>=1.6,<1.7" python demo/datahub/seed_context.py
+```
+
+Expected: all ingestion runs report success; DataHub search returns the source tables, dbt models, two dashboards, and ML model.
+
+- [ ] **Step 5: Verify the hero graph through MCP and commit**
+
+Use `search`, `get_entities`, and downstream `get_lineage` to assert `orders`, `daily_revenue`, `customer_lifetime_value`, both dashboards, and the model are returned. Save sanitized responses under `services/api/tests/fixtures/mcp/`.
+
+```powershell
+git add demo services/api/tests/fixtures/mcp
+git commit -m "feat: seed Northstar metadata graph"
+```
+
+### Task 5: Preview, publish, and retrieve assessments
+
+**Files:**
+- Extend: `services/api/src/lineageguard_api/domain.py`
+- Create: `services/api/src/lineageguard_api/publication.py`
+- Create: `services/api/src/lineageguard_api/assessment_repository.py`
+- Modify: `services/api/src/lineageguard_api/gateway.py`
+- Modify: `services/api/src/lineageguard_api/mcp_gateway.py`
+- Modify: `services/api/src/lineageguard_api/routes/assessments.py`
+- Create: `services/api/tests/test_publication.py`
+
+**Interfaces:**
+- Consumes: reviewed `Assessment` plus editable narrative fields.
+- Produces: `GET /api/assessments/{id}/publication-preview`; `POST /api/assessments/{id}/publish`; `GET /api/assessments/history?asset_urn=...`.
+
+- [ ] **Step 1: Write failing preview and partial-failure tests**
+
+```python
+# services/api/tests/test_publication.py
+import pytest
+
+from lineageguard_api.publication import build_mutation_plan, execute_mutation_plan
+
+
+def test_preview_contains_document_and_risk_property(hero_assessment) -> None:
+    plan = build_mutation_plan(hero_assessment)
+
+    assert [item.tool for item in plan.items] == ["save_document", "add_structured_properties"]
+    assert "customer_id" in plan.items[0].arguments["content"]
+    assert plan.items[1].arguments["entity_urns"] == [hero_assessment.target_urn]
+
+
+@pytest.mark.asyncio
+async def test_partial_publish_reports_each_mutation(hero_assessment, failing_second_tool) -> None:
+    result = await execute_mutation_plan(build_mutation_plan(hero_assessment), failing_second_tool)
+
+    assert result.status == "partial"
+    assert result.results[0].success is True
+    assert result.results[1].success is False
+```
+
+- [ ] **Step 2: Add publication contracts and Markdown rendering**
+
+Add `MutationItem(tool, arguments, description)`, `MutationPlan`, `MutationResult`, and `PublishResult` to `domain.py`. `build_mutation_plan()` must produce exactly two mutations in order: save the Markdown document, then add `lineageguard.latestRisk`, `lineageguard.assessmentDate`, and `lineageguard.assessmentId` properties to the target URN.
+
+- [ ] **Step 3: Implement sequential execution without false success**
+
+```python
+# services/api/src/lineageguard_api/publication.py
+from datetime import UTC, datetime
+
+from lineageguard_api.domain import Assessment, MutationItem, MutationPlan, MutationResult, PublishResult
+
+
+def build_mutation_plan(assessment: Assessment) -> MutationPlan:
+    content = "\n".join([f"# LineageGuard Assessment {assessment.id}", "", f"**Target:** `{assessment.target_urn}`", f"**Risk:** {assessment.score.risk_label.title()} ({assessment.score.risk_score}/100)", f"**Confidence:** {assessment.score.confidence_label.title()} ({assessment.score.confidence_score}/100)", "", assessment.summary, "", "## Rollout plan", *[f"- {step}" for step in assessment.rollout_steps], "", "## Affected assets", *[f"- `{asset.urn}`" for asset in assessment.evidence.affected_assets]])
+    return MutationPlan(items=[
+        MutationItem(tool="save_document", description="Save the approved assessment", arguments={"title": f"LineageGuard: {assessment.change.table.name} {assessment.change.kind.value}", "content": content}),
+        MutationItem(tool="add_structured_properties", description="Update latest assessed risk", arguments={"entity_urns": [assessment.target_urn], "properties": {"lineageguard.latestRisk": assessment.score.risk_label, "lineageguard.assessmentDate": datetime.now(UTC).date().isoformat(), "lineageguard.assessmentId": assessment.id}}),
+    ])
+
+
+async def execute_mutation_plan(plan: MutationPlan, tools) -> PublishResult:
+    results = []
+    for item in plan.items:
+        try:
+            payload = await tools.call(item.tool, item.arguments)
+            results.append(MutationResult(tool=item.tool, success=True, response=payload))
+        except Exception as exc:
+            results.append(MutationResult(tool=item.tool, success=False, error=str(exc)))
+    succeeded = sum(item.success for item in results)
+    return PublishResult(status="complete" if succeeded == len(results) else "failed" if succeeded == 0 else "partial", results=results)
+```
+
+- [ ] **Step 4: Add preview, publish, and history routes**
+
+Use an explicit repository so preview and publication reference the same reviewed draft:
+
+```python
+# services/api/src/lineageguard_api/assessment_repository.py
+from lineageguard_api.domain import Assessment
+
+class AssessmentNotFoundError(KeyError):
+    pass
+
+class InMemoryAssessmentRepository:
+    def __init__(self) -> None:
+        self._items: dict[str, Assessment] = {}
+
+    def save(self, assessment: Assessment) -> None:
+        self._items[assessment.id] = assessment.model_copy(deep=True)
+
+    def get(self, assessment_id: str) -> Assessment:
+        try:
+            return self._items[assessment_id].model_copy(deep=True)
+        except KeyError as exc:
+            raise AssessmentNotFoundError(assessment_id) from exc
+```
+
+The orchestrator saves each completed assessment. Preview loads it without mutation. Publish accepts edited narrative fields but rejects a changed ID, target URN, normalized change, deterministic score, or evidence bundle. History calls `search_documents` with the target URN and returns document URNs, titles, and modified dates.
+
+- [ ] **Step 5: Verify real write-back**
+
+Run the hero assessment, call preview, confirm no document exists yet, call publish, and then verify with `search_documents` that the new document exists. Fetch the target with `get_entities` and confirm `lineageguard.latestRisk`, `lineageguard.assessmentDate`, and `lineageguard.assessmentId` were written using the definitions loaded in Task 4.
+
+- [ ] **Step 6: Run tests and commit**
+
+Run: `uv run pytest tests/test_publication.py tests/test_assessment_routes.py -v && uv run pytest -q`
+
+Expected: preview, full success, partial success, and history cases pass.
+
+```powershell
+git add services/api
+git commit -m "feat: publish reviewed assessments to DataHub"
+```
+
+### Task 6: Automate local setup and live acceptance verification
+
+**Files:**
+- Create: `scripts/check-datahub-prereqs.ps1`
+- Create: `scripts/start-datahub.ps1`
+- Create: `scripts/load-northstar.ps1`
+- Create: `scripts/verify-northstar.ps1`
+- Create: `services/api/tests/integration/test_datahub_live.py`
+- Modify: `services/api/pyproject.toml`
+
+**Interfaces:**
+- Consumes: Docker Desktop and environment variables.
+- Produces: one-command repeatable local demo setup and an integration test proving live MCP read/write behavior.
+
+- [ ] **Step 1: Write the skipped-by-default live test**
+
+```python
+# services/api/tests/integration/test_datahub_live.py
+import os
+
+import pytest
+
+from lineageguard_api.domain import ChangeKind, MigrationChange, TableRef
+from lineageguard_api.mcp_gateway import McpDataHubGateway
+
+pytestmark = pytest.mark.skipif(os.getenv("LINEAGEGUARD_LIVE_DATAHUB") != "1", reason="set LINEAGEGUARD_LIVE_DATAHUB=1")
+
+
+@pytest.mark.asyncio
+async def test_live_orders_graph_and_document_write(live_gateway: McpDataHubGateway) -> None:
+    candidates = await live_gateway.search_assets(TableRef(schema="commerce", name="orders"))
+    evidence = await live_gateway.collect_evidence(candidates[0].urn, MigrationChange(kind=ChangeKind.RENAME_COLUMN, table=TableRef(schema="commerce", name="orders"), column="customer_id", new_column="buyer_id", source_sql="ALTER TABLE ..."))
+
+    assert evidence.downstream_count >= 4
+    assert evidence.dashboard_count == 2
+    assert evidence.ml_asset_count == 1
+    assert evidence.field_lineage_available is True
+```
+
+- [ ] **Step 2: Implement read-only prerequisite checks**
+
+`check-datahub-prereqs.ps1` must verify Docker is running, Docker Compose is available, `uv` exists, ports 5434/8080/9002 are free or owned by the expected containers, and Docker reports at least 8 GB available memory. It must make no changes and exit nonzero with a specific message for each failure.
+
+- [ ] **Step 3: Implement idempotent start and load scripts**
+
+`start-datahub.ps1` runs `uvx --from "acryl-datahub>=1.6,<1.7" datahub docker quickstart`, polls `http://localhost:8080/health` for up to five minutes, and prints the UI URL. `load-northstar.ps1` starts the demo PostgreSQL service, runs dbt, ingests PostgreSQL/dbt metadata, runs `seed_context.py`, and stops immediately on a failed step.
+
+- [ ] **Step 4: Implement MCP graph verification**
+
+`verify-northstar.ps1` sets `LINEAGEGUARD_LIVE_DATAHUB=1` only for the test process and runs:
+
+```powershell
+Set-Location services/api
+$env:LINEAGEGUARD_LIVE_DATAHUB='1'
+uv run pytest tests/integration/test_datahub_live.py -v -m integration
+```
+
+Register the `integration` marker in `pyproject.toml`.
+
+- [ ] **Step 5: Run the complete live acceptance gate**
+
+Run:
+
+```powershell
+.\scripts\check-datahub-prereqs.ps1
+.\scripts\start-datahub.ps1
+.\scripts\load-northstar.ps1
+.\scripts\verify-northstar.ps1
+```
+
+Expected: the DataHub UI is available, ingestion succeeds, the live test finds the hero graph, and a manual publish creates a searchable DataHub document and target risk properties.
+
+- [ ] **Step 6: Commit the Phase 2 deliverable**
+
+```powershell
+git add scripts services/api demo
+git commit -m "test: automate live DataHub acceptance flow"
+```
+
+## Phase 2 Acceptance Gate
+
+- `gateway_mode=mcp` performs all context reads through the official MCP server.
+- The Northstar Postgres/dbt environment is reproducible from committed files.
+- DataHub displays source datasets, transformations, two dashboards, one ML model, owners, descriptions, and downstream lineage.
+- The hero migration produces a live assessment without fixture fallback.
+- Publication preview makes no changes.
+- Confirmed publication creates a DataHub document and risk properties.
+- History retrieves the published assessment by affected asset.
+- A failed mutation produces `partial` or `failed`, never a false success.
