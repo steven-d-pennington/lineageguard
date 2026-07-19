@@ -13,7 +13,7 @@
 - Complete the Analysis Core plan before this plan.
 - Use open-source DataHub and the official DataHub MCP Server as the live metadata path.
 - Allocate at least 2 CPUs, 8 GB RAM, 2 GB swap, and 13 GB disk to Docker, matching the current DataHub quickstart guidance.
-- Set `TOOLS_IS_MUTATION_ENABLED=true` and `SAVE_DOCUMENT_TOOL_ENABLED=true` only for the MCP process used by LineageGuard. The first enables mutation tools; the second explicitly enables the intended durable-assessment path.
+- Set `TOOLS_IS_MUTATION_ENABLED=true` and `SAVE_DOCUMENT_TOOL_ENABLED=true` only for the MCP process used by LineageGuard. In upstream v0.6.0, `save_document` defaults to enabled once mutations are enabled; LineageGuard nevertheless sets and requires `true` for deterministic configuration, while `false` disables that tool.
 - Never commit DataHub tokens, database passwords, `.env` files, or generated dbt target artifacts.
 - Preserve the Phase 1 `DataHubGateway` public method signatures.
 - Read and write failures must remain distinguishable; no fixture fallback is allowed when `gateway_mode=mcp`.
@@ -79,7 +79,7 @@ scripts/
 **Interfaces:**
 - Consumes: `McpProcessConfig(command, args, env)`.
 - Produces: `McpToolClient.list_tools() -> set[str]`, `refresh_tools() -> set[str]`, `has_tool(name: str) -> bool`; and `call(name: str, arguments: dict[str, object]) -> dict[str, object]`.
-- Defines `CORE_READ_TOOLS = {"search", "get_entities", "list_schema_fields", "get_lineage"}`, `MUTATION_TOOLS = {"save_document", "add_structured_properties"}`, and `DOCUMENT_TOOLS = {"search_documents", "save_document"}`. There is deliberately no single unconditional `REQUIRED_TOOLS` set: core reads are always required, mutation tools require `TOOLS_IS_MUTATION_ENABLED=true` (with `SAVE_DOCUMENT_TOOL_ENABLED=true` for `save_document`), and `search_documents` is catalog-state dependent.
+- Defines `CORE_READ_TOOLS = {"search", "get_entities", "list_schema_fields", "get_lineage"}`, `MUTATION_TOOLS = {"save_document", "add_structured_properties"}`, and `DOCUMENT_SEARCH_TOOLS = {"search_documents"}`. There is deliberately no single unconditional `REQUIRED_TOOLS` set: core reads are always required; mutation tools require `TOOLS_IS_MUTATION_ENABLED=true`; LineageGuard explicitly requires `SAVE_DOCUMENT_TOOL_ENABLED=true` for deterministic `save_document` availability; and document search is catalog-state dependent.
 - Uses the verified MCP Python v1 API: `ClientSession`, `StdioServerParameters`, and `stdio_client`; preserve the v1 camel-case `result.structuredContent` and `result.isError` fields.
 
 - [ ] **Step 1: Add the MCP dependency and failing client test**
@@ -122,7 +122,7 @@ def test_discovery_policy_reflects_flags_and_catalog_state() -> None:
     ) == (
         McpToolClient.CORE_READ_TOOLS
         | McpToolClient.MUTATION_TOOLS
-        | {"search_documents"}
+        | McpToolClient.DOCUMENT_SEARCH_TOOLS
     )
 ```
 
@@ -157,7 +157,7 @@ class McpProcessConfig:
 class McpToolClient:
     CORE_READ_TOOLS = {"search", "get_entities", "list_schema_fields", "get_lineage"}
     MUTATION_TOOLS = {"save_document", "add_structured_properties"}
-    DOCUMENT_TOOLS = {"search_documents", "save_document"}
+    DOCUMENT_SEARCH_TOOLS = {"search_documents"}
 
     def __init__(self, config: McpProcessConfig) -> None:
         self.config = config
@@ -225,7 +225,7 @@ SAVE_DOCUMENT_TOOL_ENABLED=true
 SAVE_DOCUMENT_PARENT_TITLE=LineageGuard Assessments
 ```
 
-At startup, discover tools and require only `CORE_READ_TOOLS` for a fresh catalog. Require `MUTATION_TOOLS` only when the mutation flag is enabled (and require `save_document` only when its explicit flag is enabled). `search_documents` is dynamically hidden until at least one DataHub Document exists, so discovery must not reject a fresh catalog for its absence; after the integration gate seeds a document, rediscovery may require it for history verification. Unit tests inject a fake transport and must never spawn `uvx`/`uvx.exe`.
+At startup, discover tools and require only `CORE_READ_TOOLS` for a fresh catalog. Require `MUTATION_TOOLS` only when the mutation flag is enabled; although upstream defaults `save_document` on in that state, LineageGuard sets and requires its explicit flag to be `true` for deterministic behavior (`false` disables it). `search_documents` is dynamically hidden until at least one DataHub Document exists, so discovery must not reject a fresh catalog for its absence; after the integration gate seeds a document, refresh discovery before requiring it for history verification. Unit tests inject a fake transport and must never spawn `uvx`/`uvx.exe`.
 
 - [ ] **Step 5: Run unit verification and commit**
 
@@ -625,7 +625,7 @@ summary counts as parallel evidence.
 
 - [ ] **Step 4: Capture real tool schemas and lock canonical recorded payloads**
 
-Run the MCP server's `list_tools()` against the local instance and save JSON schemas under `docs/research/datahub-mcp-tool-schemas.json`, adjusting only adapter-private request/response keys to match v0.6.0. The capture must distinguish: the four unconditional core reads; mutation tools revealed with `TOOLS_IS_MUTATION_ENABLED=true` (and `SAVE_DOCUMENT_TOOL_ENABLED=true` for `save_document`); and document-search tools after a seed document exists. Keep all Phase 1 domain contracts and tests unchanged. Record payloads for a database-qualified target; an ADD COLUMN whose new field is absent pre-migration; valid, missing, and contradictory CHANGE_TYPE field evidence; optional rename/drop evidence; per-asset owners/assertions/criticality/field lineage; duplicate and permuted descendants; conflict cases; and prior assessment documents.
+Run the MCP server's `list_tools()` against the local instance and save JSON schemas under `docs/research/datahub-mcp-tool-schemas.json`, adjusting only adapter-private request/response keys to match v0.6.0. The capture must distinguish: the four unconditional core reads; mutation tools revealed with `TOOLS_IS_MUTATION_ENABLED=true` (with LineageGuard explicitly setting `SAVE_DOCUMENT_TOOL_ENABLED=true` even though upstream defaults it on); and document-search tools only after a seed document exists and `refresh_tools()` has observed it. Keep all Phase 1 domain contracts and tests unchanged. Record payloads for a database-qualified target; an ADD COLUMN whose new field is absent pre-migration; valid, missing, and contradictory CHANGE_TYPE field evidence; optional rename/drop evidence; per-asset owners/assertions/criticality/field lineage; duplicate and permuted descendants; conflict cases; and prior assessment documents.
 
 Expected: the saved file records the core/mutation/document groups and the flags/catalog state used for each capture; a fresh catalog is valid without `search_documents`. The adapter's recorded fixtures mirror actual tool responses with URNs anonymized only where secrets could appear. Gateway tests prove duplicate/permuted responses give identical canonical assets and aggregates; an orchestrator regression using those two MCP fixture gateways proves identical score inputs and report claims. ADD COLUMN without a pre-existing requested field succeeds with `target_field_type=None`; missing CHANGE_TYPE evidence remains `UNKNOWN`; and contradictory field/type/source evidence, plus irreconcilable identity or matched-field duplicates, produces `IntegrationUnavailableError`.
 
@@ -1059,7 +1059,26 @@ For `gateway_mode=fixture`, wire a `FixturePublicationTools` simulator with an i
 
 - [ ] **Step 5: Verify real write-back and the isolated acceptance target**
 
-Run the hero assessment, call preview, confirm no document exists yet, call confirmed publish, and then verify with `search_documents` that the new document exists. Fetch the target with `get_entities` and confirm `lineageguard.latestRisk`, `lineageguard.assessmentDate`, and `lineageguard.assessmentId` were written using the definitions loaded in Task 4. Also retain the separate controlled live acceptance write described in Task 6; it must not alter the hero target.
+Run the hero assessment, call preview, confirm no document exists yet, and call confirmed publish. Immediately after the first confirmed `save_document` result, refresh the cached MCP discovery with bounded readiness retry before requiring document search; do not rely on the fresh-catalog discovery performed at construction:
+
+```python
+import asyncio
+
+assert publish_result.results[0].tool == "save_document"
+assert publish_result.results[0].success is True
+for attempt in range(5):
+    await client.refresh_tools()
+    if client.has_tool("search_documents"):
+        break
+    if attempt == 4:
+        raise AssertionError("search_documents was not advertised after document seed")
+    await asyncio.sleep(1)
+
+history = await client.call("search_documents", {"query": f"LineageGuard {target_urn}"})
+assert history.get("documents")
+```
+
+Fetch the target with `get_entities` and confirm `lineageguard.latestRisk`, `lineageguard.assessmentDate`, and `lineageguard.assessmentId` were written using the definitions loaded in Task 4. Also retain the separate controlled live acceptance write described in Task 6; it must not alter the hero target.
 
 - [ ] **Step 6: Run tests and commit**
 
@@ -1090,6 +1109,7 @@ git commit -m "feat: publish reviewed assessments to DataHub"
 
 ```python
 # services/api/tests/integration/test_datahub_live.py
+import asyncio
 import os
 
 import pytest
@@ -1113,8 +1133,13 @@ async def test_live_orders_graph_and_controlled_write(live_gateway: McpDataHubGa
         },
     )
     assert discovery_seed
-    await live_tools.refresh_tools()
-    assert live_tools.has_tool("search_documents")
+    for attempt in range(5):
+        await live_tools.refresh_tools()
+        if live_tools.has_tool("search_documents"):
+            break
+        if attempt == 4:
+            raise AssertionError("search_documents was not advertised after document seed")
+        await asyncio.sleep(1)
 
     candidates = await live_gateway.search_assets(
         TableRef(database="northstar", schema="commerce", name="orders")
@@ -1181,7 +1206,7 @@ async def test_live_orders_graph_and_controlled_write(live_gateway: McpDataHubGa
 
 - [ ] **Step 4: Implement MCP graph and controlled-write verification**
 
-`verify-northstar.ps1` sets `LINEAGEGUARD_LIVE_DATAHUB=1` only for the test process and runs the test with `TOOLS_IS_MUTATION_ENABLED=true` and `SAVE_DOCUMENT_TOOL_ENABLED=true` in the MCP process environment. The live fixture first performs fresh-catalog discovery with the Task 1 policy, saves the seed document shown above, then refreshes discovery before requiring `search_documents`.
+`verify-northstar.ps1` sets `LINEAGEGUARD_LIVE_DATAHUB=1` only for the test process and runs the test with `TOOLS_IS_MUTATION_ENABLED=true` and `SAVE_DOCUMENT_TOOL_ENABLED=true` in the MCP process environment. The live fixture first performs fresh-catalog discovery with the Task 1 policy, saves the seed document shown above, then retries `refresh_tools()` up to five times before requiring `search_documents`, accommodating eventual document indexing/advertisement.
 
 ```powershell
 Set-Location services/api
@@ -1202,7 +1227,7 @@ Run:
 .\scripts\verify-northstar.ps1
 ```
 
-Expected: the DataHub UI is available, ingestion succeeds, and the live test finds the database-qualified hero candidate, typed target field, canonical sorted evidence, per-asset owner/quality metadata, and model-input lineage edge. Initial discovery accepts a fresh catalog without `search_documents`; the test saves a document seed and refreshes discovery before requiring document search. It then performs a controlled real `save_document` plus structured-property write only against the isolated acceptance target. The uniquely titled document is safely retained (DataHub document deletion is not assumed); the test verifies it by search and must never modify the hero target. A separate manual publish creates the hero document and target risk properties.
+Expected: the DataHub UI is available, ingestion succeeds, and the live test finds the database-qualified hero candidate, typed target field, canonical sorted evidence, per-asset owner/quality metadata, and model-input lineage edge. Initial discovery accepts a fresh catalog without `search_documents`; the test saves a document seed and retries discovery refresh before requiring document search. It then performs a controlled real `save_document` plus structured-property write only against the isolated acceptance target. The uniquely titled document is safely retained (DataHub document deletion is not assumed); the test verifies it by search and must never modify the hero target. A separate manual publish creates the hero document and target risk properties.
 
 - [ ] **Step 6: Commit the Phase 2 deliverable**
 
@@ -1219,7 +1244,7 @@ git commit -m "test: automate live DataHub acceptance flow"
 - Discovery requires the four core reads unconditionally; it requires mutation
   tools only for enabled mutation flags and treats `search_documents` as
   catalog-state dependent. The live gate first seeds a DataHub Document and
-  refreshes discovery before it requires document search.
+  retries discovery refresh before it requires document search.
 - MCP search returns `AssetCandidate` records with explicit database and qualified
   identity. It filters database/schema/name case-insensitively, marks exact only
   for one database- and schema-qualified result, and returns candidates through
