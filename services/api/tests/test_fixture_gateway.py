@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 
 from lineageguard_api.domain import ChangeKind, MigrationChange, TableRef
+from lineageguard_api.errors import LineageGuardError
 from lineageguard_api.fixture_gateway import FixtureDataHubGateway
 from lineageguard_api.gateway import DataHubGateway
 
@@ -92,3 +93,15 @@ async def test_fixture_gateway_reports_unknown_when_target_has_no_descendants() 
     assert evidence.affected_assets == []
     assert evidence.unknowns == ["No downstream lineage was returned."]
     assert evidence.field_lineage_available is False
+
+
+@pytest.mark.asyncio
+async def test_fixture_gateway_rejects_an_unknown_selected_urn() -> None:
+    gateway = FixtureDataHubGateway(FIXTURE_PATH)
+    missing_urn = "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.missing.orders,PROD)"
+
+    with pytest.raises(LineageGuardError) as error:
+        await gateway.collect_evidence(missing_urn, orders_rename())
+
+    assert type(error.value).__name__ == "AssetNotFoundError"
+    assert str(error.value) == f"Selected asset was not found: {missing_urn}"

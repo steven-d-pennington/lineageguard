@@ -8,6 +8,7 @@ from lineageguard_api.domain import (
     MigrationChange,
     TableRef,
 )
+from lineageguard_api.errors import AssetNotFoundError
 
 
 class FixtureDataHubGateway:
@@ -34,11 +35,14 @@ class FixtureDataHubGateway:
         ]
 
     async def collect_evidence(self, urn: str, change: MigrationChange) -> EvidenceBundle:
+        target = next((asset for asset in self.data["assets"] if asset["urn"] == urn), None)
+        if target is None:
+            raise AssetNotFoundError(f"Selected asset was not found: {urn}")
+
         descendants = self.data["lineage"].get(urn, [])
         assets = [AssetRef.model_validate(item) for item in descendants]
         owned = sum(bool(asset.owner_names) for asset in assets)
         quality = sum(bool(item.get("quality_checks")) for item in descendants)
-        target = next(asset for asset in self.data["assets"] if asset["urn"] == urn)
         return EvidenceBundle(
             target_urn=urn,
             target_name=target["qualified_name"],
