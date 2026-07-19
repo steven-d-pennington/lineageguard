@@ -17,6 +17,10 @@
 - Never commit DataHub tokens, database passwords, `.env` files, or generated dbt target artifacts.
 - Preserve the Phase 1 `DataHubGateway` public method signatures.
 - Read and write failures must remain distinguishable; no fixture fallback is allowed when `gateway_mode=mcp`.
+- Preserve the Phase 1 canonical-evidence boundary in MCP mode: candidates retain
+  database-qualified identity and stable ordering, raw lineage is normalized only
+  through the shared canonicalizer, and all evidence aggregates are derived from
+  canonical assets rather than MCP-provided summary counts.
 - Publishing requires an explicit API request after review and returns per-mutation results.
 - Every Docker Compose command run from the repository root must include `-f demo/compose.yaml`, including `up`, `exec`, `ps`, and `down` invocations in scripts and verification instructions.
 - Use the DataHub MCP server's `save_document` for durable assessments and `add_structured_properties` for the three committed LineageGuard property definitions.
@@ -32,6 +36,7 @@ services/api/
   src/lineageguard_api/
     mcp_client.py                       MCP stdio session and tool invocation
     mcp_gateway.py                      Live DataHubGateway mapping
+    gateway_canonicalizer.py            Existing Phase 1 lineage/candidate normalization reused by MCP
     publication.py                      Assessment document rendering and mutation plan
     assessment_repository.py            Draft storage and publish integrity checks
     fixture_publication.py              Explicit non-live publication simulator for browser tests
@@ -184,14 +189,22 @@ git commit -m "feat: add DataHub MCP tool client"
 - Create: `services/api/tests/fixtures/mcp/search_orders.json`
 - Create: `services/api/tests/fixtures/mcp/orders_entity.json`
 - Create: `services/api/tests/fixtures/mcp/orders_lineage.json`
+- Create: `services/api/tests/fixtures/mcp/orders_lineage_duplicate.json`
+- Create: `services/api/tests/fixtures/mcp/orders_lineage_conflict.json`
 - Create: `services/api/tests/fixtures/mcp/orders_fields.json`
+- Create: `services/api/tests/fixtures/mcp/orders_history.json`
 - Create: `services/api/tests/test_mcp_gateway.py`
+- Modify: `services/api/tests/test_orchestrator.py`
 - Modify: `services/api/src/lineageguard_api/app.py`
 - Modify: `services/api/src/lineageguard_api/settings.py`
 
 **Interfaces:**
 - Consumes: `McpToolClient` and Phase 1 gateway calls.
-- Produces: `McpDataHubGateway.search_assets` and `collect_evidence` with the exact Phase 1 contracts.
+- Produces: `McpDataHubGateway.search_assets(table: TableRef) -> list[AssetCandidate]`
+  and `collect_evidence(urn: str, change: MigrationChange) -> EvidenceBundle` with
+  the exact Phase 1 contracts. The adapter may change MCP-private request/response
+  mappings after tool-schema discovery, but it may not add a fallback signature or
+  weaken the Phase 1 evidence invariants.
 
 - [ ] **Step 1: Write failing gateway tests with a recording tool caller**
 
@@ -199,7 +212,8 @@ git commit -m "feat: add DataHub MCP tool client"
 # services/api/tests/test_mcp_gateway.py
 import pytest
 
-from lineageguard_api.domain import ChangeKind, MigrationChange, TableRef
+from lineageguard_api.domain import ChangeKind, FieldTypeEvidence, MigrationChange, TableRef
+from lineageguard_api.errors import IntegrationUnavailableError
 from lineageguard_api.mcp_gateway import McpDataHubGateway
 
 
@@ -214,13 +228,117 @@ class RecordingTools:
 
 
 @pytest.mark.asyncio
-async def test_search_uses_structured_query_and_preserves_urn() -> None:
-    tools = RecordingTools({"search": {"entities": [{"urn": "urn:orders", "name": "orders", "type": "DATASET", "platform": "postgres", "qualifiedName": "northstar.commerce.orders"}]}})
-    result = await McpDataHubGateway(tools).search_assets(TableRef(schema="commerce", name="orders"))
+async def test_search_preserves_database_exactness_and_deterministic_order() -> None:
+    tools = RecordingTools(
+        {
+            "search": {
+                "entities": [
+                    {
+                        "urn": "urn:archive-orders",
+                        "name": "orders",
+                        "platform": "postgres",
+                        "database": "northstar",
+                        "qualifiedName": "northstar.archive.orders",
+                    },
+                    {
+                        "urn": "urn:commerce-orders",
+                        "name": "orders",
+                        "platform": "postgres",
+                        "database": "northstar",
+                        "qualifiedName": "northstar.commerce.orders",
+                    },
+                ]
+            }
+        }
+    )
+    gateway = McpDataHubGateway(tools)
 
-    assert result[0].urn == "urn:orders"
-    assert tools.calls == [("search", {"query": "/q orders AND platform:postgres", "entity_types": ["dataset"]})]
+    ambiguous = await gateway.search_assets(TableRef(name="orders"))
+    exact = await gateway.search_assets(
+        TableRef(database="northstar", schema="commerce", name="orders")
+    )
+
+    assert [candidate.qualified_name for candidate in ambiguous] == [
+        "northstar.archive.orders",
+        "northstar.commerce.orders",
+    ]
+    assert all(candidate.exact_match is False for candidate in ambiguous)
+    assert len(exact) == 1
+    assert exact[0].urn == "urn:commerce-orders"
+    assert exact[0].database == "northstar"
+    assert exact[0].qualified_name == "northstar.commerce.orders"
+    assert exact[0].exact_match is True
+
+
+@pytest.mark.asyncio
+async def test_collect_evidence_canonicalizes_and_preserves_phase_one_provenance() -> None:
+    change = MigrationChange(
+        kind=ChangeKind.CHANGE_TYPE,
+        table=TableRef(database="northstar", schema="commerce", name="orders"),
+        column="order_total",
+        new_type="numeric(8,2)",
+        source_sql="ALTER TABLE commerce.orders ALTER COLUMN order_total TYPE numeric(8,2)",
+    )
+    gateway = McpDataHubGateway(RecordingTools(recorded_duplicate_lineage_payloads()))
+    permuted_gateway = McpDataHubGateway(
+        RecordingTools(recorded_permuted_duplicate_lineage_payloads())
+    )
+
+    evidence = await gateway.collect_evidence("urn:commerce-orders", change)
+    permuted = await permuted_gateway.collect_evidence("urn:commerce-orders", change)
+
+    assert [asset.urn for asset in evidence.affected_assets] == sorted(
+        {asset.urn for asset in evidence.affected_assets}
+    )
+    assert evidence.affected_assets == permuted.affected_assets
+    assert evidence.downstream_count == permuted.downstream_count
+    order_facts = next(asset for asset in evidence.affected_assets if asset.urn == "urn:order-facts")
+    assert order_facts.hop == 1
+    assert order_facts.critical is True
+    assert order_facts.owner_names == ["Analytics Engineering", "Data Platform"]
+    assert order_facts.quality_checks == ["not_null_order_total", "volume_check"]
+    assert order_facts.matched_field == "order_total"
+    assert evidence.dashboard_count == sum(
+        asset.entity_type == "dashboard" for asset in evidence.affected_assets
+    )
+    assert evidence.ml_asset_count == sum(
+        asset.entity_type == "mlModel" for asset in evidence.affected_assets
+    )
+    assert evidence.critical_count == sum(asset.critical for asset in evidence.affected_assets)
+    assert evidence.owner_coverage == pytest.approx(
+        sum(bool(asset.owner_names) for asset in evidence.affected_assets)
+        / evidence.downstream_count
+    )
+    assert evidence.quality_coverage == pytest.approx(
+        sum(bool(asset.quality_checks) for asset in evidence.affected_assets)
+        / evidence.downstream_count
+    )
+    assert evidence.target_field_type == FieldTypeEvidence(
+        field_name="order_total",
+        data_type="numeric(12,2)",
+        source_urn="urn:commerce-orders",
+    )
+    assert evidence.prior_warning_count == len(evidence.prior_assessment_urns)
+    assert evidence.prior_assessment_urns == sorted(set(evidence.prior_assessment_urns))
+
+
+@pytest.mark.asyncio
+async def test_collect_evidence_rejects_conflicting_duplicate_lineage() -> None:
+    gateway = McpDataHubGateway(RecordingTools(recorded_conflicting_lineage_payloads()))
+
+    with pytest.raises(IntegrationUnavailableError, match="Conflicting"):
+        await gateway.collect_evidence("urn:commerce-orders", change_type_orders())
 ```
+
+The recorded payload suite must also cover duplicate and permuted tool results,
+database-qualified search filtering, per-asset owner/quality/hop/critical/matched-field
+provenance, target field type provenance, and unique sorted history document URNs.
+The required candidate behavior is its explicit database, qualified name, exactness,
+and deterministic ordering. `recorded_duplicate_lineage_payloads`,
+`recorded_permuted_duplicate_lineage_payloads`, and
+`recorded_conflicting_lineage_payloads` are small fixture-loader helpers over the
+named JSON files in this task; keep the payload variation in fixtures rather than
+manufacturing it inside the adapter.
 
 - [ ] **Step 2: Run the test and verify failure**
 
@@ -240,7 +358,19 @@ Expected: import failure for `mcp_gateway`.
 
 ```python
 # services/api/src/lineageguard_api/mcp_gateway.py
-from lineageguard_api.domain import AssetCandidate, AssetRef, EvidenceBundle, MigrationChange, TableRef
+from lineageguard_api.domain import (
+    AssetCandidate,
+    AssetRef,
+    EvidenceBundle,
+    FieldTypeEvidence,
+    MigrationChange,
+    TableRef,
+)
+from lineageguard_api.errors import IntegrationUnavailableError
+from lineageguard_api.gateway_canonicalizer import (
+    canonicalize_affected_assets,
+    sort_asset_candidates,
+)
 
 
 class McpDataHubGateway:
@@ -251,41 +381,108 @@ class McpDataHubGateway:
         query = f"/q {table.name} AND platform:postgres"
         payload = await self.tools.call("search", {"query": query, "entity_types": ["dataset"]})
         candidates = []
-        for item in payload.get("entities", payload.get("searchResults", [])):
-            qualified = item.get("qualifiedName", item.get("name", ""))
-            schema_match = table.schema_name is None or f".{table.schema_name}." in f".{qualified}."
-            candidates.append(AssetCandidate(urn=item["urn"], name=item.get("name", qualified.rsplit(".", 1)[-1]), platform=item.get("platform", "postgres"), qualified_name=qualified, exact_match=schema_match and qualified.endswith(f".{table.name}")))
-        return sorted(candidates, key=lambda item: (not item.exact_match, item.qualified_name))
+        for item in _search_items(payload):
+            candidate = _candidate_from_search_result(item)
+            if _candidate_matches_table(candidate, table):
+                candidates.append(candidate)
+        exact_match = (
+            table.database is not None
+            and table.schema_name is not None
+            and len(candidates) == 1
+        )
+        return sort_asset_candidates(
+            [candidate.model_copy(update={"exact_match": exact_match}) for candidate in candidates]
+        )
 
     async def collect_evidence(self, urn: str, change: MigrationChange) -> EvidenceBundle:
         fields = await self.tools.call("list_schema_fields", {"urn": urn, "query": change.column})
         lineage = await self.tools.call("get_lineage", {"urn": urn, "direction": "downstream", "max_hops": 3})
-        raw_assets = lineage.get("entities", lineage.get("lineage", []))
-        entity_urns = [item["urn"] for item in raw_assets]
+        raw_descendants = _lineage_items(lineage)
+        entity_urns = sorted({item["urn"] for item in raw_descendants})
         entities = await self.tools.call("get_entities", {"urns": [urn, *entity_urns]})
         history = await self.tools.call("search_documents", {"query": f"LineageGuard {urn}"})
-        details = {item["urn"]: item for item in entities.get("entities", [])}
-        assets = [AssetRef(urn=item["urn"], name=details.get(item["urn"], item).get("name", item["urn"]), entity_type=details.get(item["urn"], item).get("type", "dataset"), hop=item.get("degree", item.get("hop", 1)), owner_names=[owner.get("name", owner.get("urn", "")) for owner in details.get(item["urn"], {}).get("owners", [])], critical=details.get(item["urn"], {}).get("criticality") in {"HIGH", "CRITICAL"}, matched_field=change.column if item.get("columnLineage") else None) for item in raw_assets]
+        details = _entities_by_urn(entities)
+        target = _require_entity(details, urn)
+        assets = canonicalize_affected_assets(
+            _asset_ref_from_mcp(item, _require_entity(details, item["urn"]), change.column)
+            for item in raw_descendants
+        )
+        target_field_type = _target_field_type(fields, change.column, urn)
+        prior_assessment_urns = _related_document_urns(history, urn)
         owned = sum(bool(asset.owner_names) for asset in assets)
-        quality = sum(bool(details.get(asset.urn, {}).get("assertions")) for asset in assets)
-        return EvidenceBundle(target_urn=urn, target_name=details.get(urn, {}).get("name", urn), affected_assets=assets, downstream_count=len(assets), dashboard_count=sum(asset.entity_type.lower() == "dashboard" for asset in assets), ml_asset_count=sum(asset.entity_type.lower() in {"mlmodel", "ml_model"} for asset in assets), critical_count=sum(asset.critical for asset in assets), owner_coverage=owned / len(assets) if assets else 0, quality_coverage=quality / len(assets) if assets else 0, field_lineage_available=bool(fields.get("fields")) and any(asset.matched_field for asset in assets), prior_warning_count=len(history.get("documents", [])), unknowns=[] if assets else ["DataHub returned no downstream lineage."])
+        quality = sum(bool(asset.quality_checks) for asset in assets)
+        field_lineage_available = any(
+            asset.matched_field is not None
+            and asset.matched_field.casefold() == change.column.casefold()
+            for asset in assets
+        )
+        return EvidenceBundle(
+            target_urn=urn,
+            target_name=target["name"],
+            target_field_type=target_field_type,
+            affected_assets=assets,
+            downstream_count=len(assets),
+            dashboard_count=sum(asset.entity_type == "dashboard" for asset in assets),
+            ml_asset_count=sum(asset.entity_type == "mlModel" for asset in assets),
+            critical_count=sum(asset.critical for asset in assets),
+            owner_coverage=owned / len(assets) if assets else 0.0,
+            quality_coverage=quality / len(assets) if assets else 0.0,
+            field_lineage_available=field_lineage_available,
+            prior_warning_count=len(prior_assessment_urns),
+            prior_assessment_urns=prior_assessment_urns,
+            unknowns=_unknowns_from_canonical_assets(
+                target_name=target["name"],
+                column=change.column,
+                assets=assets,
+                field_lineage_available=field_lineage_available,
+            ),
+        )
 ```
 
-- [ ] **Step 4: Capture real tool schemas before locking fixture payloads**
+`_candidate_from_search_result` must construct every `AssetCandidate` with a
+non-empty `database` and `qualified_name`, using the verified v0.6.0 response
+field or a documented adapter-private parse of the database-qualified name.
+`_candidate_matches_table` compares database, schema, and table name
+case-insensitively. Only a database-**and**-schema-qualified request with one
+viable candidate is `exact_match=True`; schema-only matches remain suggestions.
 
-Run the MCP server's `list_tools()` against the local instance, save the JSON schemas for the seven required tools under `docs/research/datahub-mcp-tool-schemas.json`, and adjust only adapter-private request/response keys to match v0.6.0. Keep all Phase 1 domain contracts and tests unchanged.
+`_asset_ref_from_mcp` must normalize MCP entity types to the Phase 1 strings and
+retain `owner_names`, `quality_checks` as assertion/check names, `hop`,
+`critical`, and the actual matched field. It must not infer a matched field from
+the mere existence of a column-lineage section. `_target_field_type` returns a
+`FieldTypeEvidence` only for the requested field (case-insensitive), with a
+nonblank data type and `source_urn=urn`; missing or contradictory target type
+payloads fail closed with `IntegrationUnavailableError` rather than borrowing a
+different field's type.
 
-Expected: the saved file names every required tool; the adapter's recorded fixtures mirror actual tool responses with URNs anonymized only where secrets could appear.
+Raw descendants must enter `canonicalize_affected_assets` before *any* counts,
+coverage, unknowns, score inputs, or report inputs are derived. The shared helper
+sorts URNs and coalesces duplicate records by minimum hop, merged deterministic
+owners/quality checks, and preserved criticality; identity or matched-field
+conflicts raise `IntegrationUnavailableError`. `_related_document_urns` filters
+history to documents explicitly related to the target, rejects a related record
+without a stable document URN, and returns a unique sorted list. Never trust MCP
+summary counts as parallel evidence.
+
+- [ ] **Step 4: Capture real tool schemas and lock canonical recorded payloads**
+
+Run the MCP server's `list_tools()` against the local instance, save the JSON schemas for the seven required tools under `docs/research/datahub-mcp-tool-schemas.json`, and adjust only adapter-private request/response keys to match v0.6.0. Keep all Phase 1 domain contracts and tests unchanged. Record payloads for a database-qualified target, typed target fields, per-asset owners/assertions/criticality/field lineage, duplicate and permuted descendants, conflict cases, and prior assessment documents.
+
+Expected: the saved file names every required tool; the adapter's recorded fixtures mirror actual tool responses with URNs anonymized only where secrets could appear. Gateway tests prove duplicate/permuted responses give identical canonical assets and aggregates; an orchestrator regression using those two MCP fixture gateways proves identical score inputs and report claims. Irreconcilable identity or matched-field duplicates produce `IntegrationUnavailableError`.
 
 - [ ] **Step 5: Switch application construction by gateway mode**
 
-Extend `Settings` with `datahub_gms_url`, `datahub_gms_token`, `datahub_mcp_command`, and `datahub_mcp_package`. In `create_app()`, construct `McpToolClient` and `McpDataHubGateway` only when `gateway_mode == "mcp"`; retain `FixtureDataHubGateway` for explicit demo-fixture mode.
+Extend `Settings` with `datahub_gms_url`, `datahub_gms_token`, `datahub_mcp_command`, and `datahub_mcp_package`. In `create_app()`, construct `McpToolClient` and `McpDataHubGateway` only when `gateway_mode == "mcp"`; retain `FixtureDataHubGateway` only for explicit fixture mode. If MCP construction, discovery, or reads fail in MCP mode, surface the typed integration failure and its HTTP 503 mapping—never instantiate, retry through, or synthesize evidence from the fixture gateway.
 
 - [ ] **Step 6: Run unit tests and commit**
 
-Run: `uv run pytest tests/test_mcp_gateway.py -v && uv run pytest -q`
+Run: `uv run pytest tests/test_mcp_gateway.py -v && uv run pytest -q -W error && uv run ruff check src tests`
 
-Expected: all tests pass without network access.
+Expected: all tests pass without network access. The MCP tests explicitly cover
+database-qualified matching/exactness and sorted candidates; canonical duplicate
+and permutation behavior; conflict rejection; quality, target-type, and matched
+field provenance; canonical aggregate derivation; unique sorted history document
+URNs; and the no-fixture-fallback MCP construction path.
 
 ```powershell
 git add services/api docs/research/datahub-mcp-tool-schemas.json
@@ -552,7 +749,7 @@ def emit_governance(emitter, urn: str, owners: list[str], critical: bool) -> Non
         emitter.emit(MetadataChangeProposalWrapper(entityUrn=urn, aspect=aspect))
 ```
 
-Apply owners to at least six of the seven affected assets and `BusinessCritical` to the Executive Revenue Dashboard. Seed the model's input dataset relationship as a real DataHub lineage/model-input edge (`customer_lifetime_value -> Customer Segmentation Model`), not as a custom-property hint, and add a pure seed test plus live MCP lineage assertion for that edge. Also seed a dedicated, non-hero `northstar.analytics.lineageguard_acceptance_target` dataset for live mutation acceptance; no demo business asset may be used for this test-only property write. The MCP gateway maps that tag to `AssetRef.critical=True`; the final live test asserts both coverage and criticality.
+Apply owners to at least six of the seven affected assets and `BusinessCritical` to the Executive Revenue Dashboard. Ingest or seed named quality assertions/checks for the intended quality-covered assets so the MCP adapter can retain them as each asset's `AssetRef.quality_checks`, rather than reducing them to a global count. Seed the model's input dataset relationship as a real DataHub lineage/model-input edge (`customer_lifetime_value -> Customer Segmentation Model`), not as a custom-property hint, and add a pure seed test plus live MCP lineage assertion for that edge. Also seed a dedicated, non-hero `northstar.analytics.lineageguard_acceptance_target` dataset for live mutation acceptance; no demo business asset may be used for this test-only property write. The MCP gateway maps that tag to `AssetRef.critical=True`; the final live test asserts per-asset ownership/quality provenance, coverage, and criticality.
 
 - [ ] **Step 4: Run ingestion and enrichment**
 
@@ -695,7 +892,7 @@ class InMemoryAssessmentRepository:
 
 The orchestrator saves each completed assessment. `POST .../publication-preview` loads it without mutation, accepts only editable narrative fields, and records the resulting frozen `PublicationPreview` as the latest revision for that assessment. `POST .../publish` accepts `{preview_digest, confirmed}` only: reject `confirmed is not True` server-side with `422 explicit_confirmation_required`; reject a digest other than the latest stored preview with `409 stale_publication_preview`; execute the stored frozen plan, never a client-supplied narrative. Any narrative edit requires a new preview and digest. Continue rejecting changes to ID, target URN, normalized change, deterministic score, or evidence bundle.
 
-For `gateway_mode=fixture`, wire a `FixturePublicationTools` simulator with an in-memory document/property store. It may return mutation results marked `simulation: true` and support fixture history, but it must never claim a DataHub write, synthesize live evidence, or be selected in MCP mode. Add a fixture-mode route test proving the complete preview/confirmed-publish path works without DataHub and returns the explicit simulation marker. History calls live `search_documents` only in MCP mode and returns document URNs, titles, and modified dates.
+For `gateway_mode=fixture`, wire a `FixturePublicationTools` simulator with an in-memory document/property store. It may return mutation results marked `simulation: true` and support fixture history, but it must never claim a DataHub write, synthesize live evidence, or be selected in MCP mode. Add a fixture-mode route test proving the complete preview/confirmed-publish path works without DataHub and returns the explicit simulation marker. In MCP mode, history calls live `search_documents` only and returns unique, sorted stable document URNs with titles and modified dates. The gateway's assessment-history normalization filters to documents related to the target and requires `prior_warning_count == len(prior_assessment_urns)`; it does not substitute fixture history after a live failure.
 
 - [ ] **Step 5: Verify real write-back and the isolated acceptance target**
 
@@ -742,16 +939,51 @@ pytestmark = pytest.mark.skipif(os.getenv("LINEAGEGUARD_LIVE_DATAHUB") != "1", r
 
 @pytest.mark.asyncio
 async def test_live_orders_graph_and_controlled_write(live_gateway: McpDataHubGateway, live_tools) -> None:
-    candidates = await live_gateway.search_assets(TableRef(schema="commerce", name="orders"))
-    evidence = await live_gateway.collect_evidence(candidates[0].urn, MigrationChange(kind=ChangeKind.RENAME_COLUMN, table=TableRef(schema="commerce", name="orders"), column="customer_id", new_column="buyer_id", source_sql="ALTER TABLE ..."))
+    candidates = await live_gateway.search_assets(
+        TableRef(database="northstar", schema="commerce", name="orders")
+    )
+    assert len(candidates) == 1
+    assert candidates[0].database == "northstar"
+    assert candidates[0].exact_match is True
+
+    evidence = await live_gateway.collect_evidence(
+        candidates[0].urn,
+        MigrationChange(
+            kind=ChangeKind.RENAME_COLUMN,
+            table=TableRef(database="northstar", schema="commerce", name="orders"),
+            column="customer_id",
+            new_column="buyer_id",
+            source_sql="ALTER TABLE commerce.orders RENAME COLUMN customer_id TO buyer_id",
+        ),
+    )
 
     assert evidence.downstream_count >= 4
+    assert evidence.downstream_count == len(evidence.affected_assets)
     assert evidence.dashboard_count == 2
     assert evidence.ml_asset_count == 1
     assert evidence.field_lineage_available is True
+    assert evidence.target_field_type is not None
+    assert evidence.target_field_type.field_name.casefold() == "customer_id"
+    assert evidence.target_field_type.source_urn == candidates[0].urn
+    assert evidence.target_field_type.data_type
+    assert [asset.urn for asset in evidence.affected_assets] == sorted(
+        {asset.urn for asset in evidence.affected_assets}
+    )
+    assert any(asset.owner_names for asset in evidence.affected_assets)
+    assert any(asset.quality_checks for asset in evidence.affected_assets)
+    assert evidence.prior_warning_count == len(evidence.prior_assessment_urns)
+    assert evidence.prior_assessment_urns == sorted(set(evidence.prior_assessment_urns))
 
-    acceptance = await live_gateway.search_assets(TableRef(schema="analytics", name="lineageguard_acceptance_target"))
+    acceptance = await live_gateway.search_assets(
+        TableRef(
+            database="northstar",
+            schema="analytics",
+            name="lineageguard_acceptance_target",
+        )
+    )
     assert len(acceptance) == 1
+    assert acceptance[0].database == "northstar"
+    assert acceptance[0].exact_match is True
     artifact_id = __import__("uuid").uuid4().hex
     document = await live_tools.call("save_document", {"title": f"LineageGuard MCP acceptance {artifact_id}", "content": f"Controlled live acceptance artifact {artifact_id}; safe to retain."})
     properties = await live_tools.call("add_structured_properties", {"entity_urns": [acceptance[0].urn], "properties": {"lineageguard.latestRisk": "low", "lineageguard.assessmentDate": "2026-07-18", "lineageguard.assessmentId": f"acceptance-{artifact_id}"}})
@@ -793,7 +1025,7 @@ Run:
 .\scripts\verify-northstar.ps1
 ```
 
-Expected: the DataHub UI is available, ingestion succeeds, the live test finds the hero graph and the model-input lineage edge, then performs a controlled real `save_document` plus structured-property write only against the isolated acceptance target. The uniquely titled document is safely retained (DataHub document deletion is not assumed); the test verifies it by search and must never modify the hero target. A separate manual publish creates the hero document and target risk properties.
+Expected: the DataHub UI is available, ingestion succeeds, and the live test finds the database-qualified hero candidate, typed target field, canonical sorted evidence, per-asset owner/quality metadata, and model-input lineage edge. It then performs a controlled real `save_document` plus structured-property write only against the isolated acceptance target. The uniquely titled document is safely retained (DataHub document deletion is not assumed); the test verifies it by search and must never modify the hero target. A separate manual publish creates the hero document and target risk properties.
 
 - [ ] **Step 6: Commit the Phase 2 deliverable**
 
@@ -804,11 +1036,39 @@ git commit -m "test: automate live DataHub acceptance flow"
 
 ## Phase 2 Acceptance Gate
 
-- `gateway_mode=mcp` performs all context reads through the official MCP server.
+- `gateway_mode=mcp` performs every context read through the official MCP server,
+  preserves the Phase 1 `DataHubGateway` signatures, and never falls back to
+  fixture evidence after MCP construction, discovery, or tool-call failure.
+- MCP search returns `AssetCandidate` records with explicit database and qualified
+  identity. It filters database/schema/name case-insensitively, marks exact only
+  for one database- and schema-qualified result, and returns candidates through
+  the shared deterministic sorter.
+- MCP evidence retains each canonical `AssetRef`'s owner names, named quality
+  checks, hop, criticality, and actual matched-field provenance. Target schema
+  evidence is a requested-field `FieldTypeEvidence` with a nonblank type and
+  the selected target URN as its source.
+- Raw downstream MCP results pass through `canonicalize_affected_assets` before
+  evidence construction. Duplicate/permuted URNs yield the same sorted canonical
+  assets, counts, score inputs, and claims; identity or matched-field conflicts
+  fail closed with `IntegrationUnavailableError`.
+- Downstream, dashboard, ML, critical, owner, and quality values are all derived
+  from canonical assets. No MCP summary count is used as a parallel source of
+  truth.
+- Prior assessment history carries unique sorted stable document URNs, and
+  `prior_warning_count` exactly equals that list length. History, governance,
+  and missing-lineage factor provenance remains sourceable under the Phase 1
+  score contract.
 - The Northstar Postgres/dbt environment is reproducible from committed files.
-- DataHub displays source datasets, transformations, two dashboards, one ML model, owners, descriptions, and downstream lineage.
+- DataHub displays source datasets, transformations, two dashboards, one ML
+  model, owners, named quality assertions/checks, descriptions, and downstream
+  lineage.
+- Recorded MCP tests cover database-qualified matching, quality/type/field
+  provenance, duplicate/permuted canonicalization, conflict rejection, and
+  history URNs; the live test verifies the real graph retains the same public
+  evidence shape.
 - The hero migration produces a live assessment without fixture fallback.
 - Publication preview makes no changes.
 - Confirmed publication creates a DataHub document and risk properties.
-- History retrieves the published assessment by affected asset.
+- History retrieves the published assessment by affected asset with stable
+  document-URN provenance.
 - A failed mutation produces `partial` or `failed`, never a false success.
