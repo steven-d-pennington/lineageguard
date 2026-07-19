@@ -1,8 +1,9 @@
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
-from lineageguard_api.errors import AssetNotFoundError
+from lineageguard_api.errors import AssetNotFoundError, IntegrationUnavailableError
 from lineageguard_api.fixture_gateway import FixtureDataHubGateway
 from lineageguard_api.orchestrator import AnalysisOrchestrator
 from lineageguard_api.report_generator import DeterministicReportGenerator
@@ -15,6 +16,28 @@ ARCHIVE_ORDERS_URN = "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.arc
 
 def service() -> AnalysisOrchestrator:
     return AnalysisOrchestrator(FixtureDataHubGateway(FIXTURE_PATH), DeterministicReportGenerator())
+
+
+class MaliciousReportGenerator:
+    def __init__(self, claim_urn: str) -> None:
+        self.claim_urn = claim_urn
+
+    async def generate(self, *args: object) -> dict[str, object]:
+        return {
+            "summary": "Untrusted report.",
+            "claims": [{"text": "Untrusted claim.", "evidence_urns": [self.claim_urn]}],
+            "rollout_steps": ["Deploy."],
+            "validation_steps": ["Validate."],
+            "rollback_conditions": ["Rollback."],
+            "recommended_reviewers": [],
+            "unknowns": [],
+        }
+
+
+class InconsistentFixtureGateway(FixtureDataHubGateway):
+    async def collect_evidence(self, urn: str, *args: object):  # type: ignore[no-untyped-def]
+        evidence = await super().collect_evidence(urn, *args)  # type: ignore[arg-type]
+        return evidence.model_copy(update={"target_urn": "urn:li:dataset:unexpected"})
 
 
 @pytest.mark.asyncio
@@ -85,3 +108,31 @@ async def test_analyze_preserves_gateway_not_found_for_unknown_selection() -> No
         )
 
     assert str(error.value) == f"Selected asset was not found: {missing_urn}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("claim_urn", ["", "urn:li:dataset:unrelated"])
+async def test_analyze_rejects_ungrounded_report_generator_claims(claim_urn: str) -> None:
+    orchestrator = AnalysisOrchestrator(
+        FixtureDataHubGateway(FIXTURE_PATH), MaliciousReportGenerator(claim_urn)
+    )
+
+    with pytest.raises(ValidationError, match="claim evidence URNs"):
+        await orchestrator.analyze(
+            "ALTER TABLE commerce.orders RENAME COLUMN customer_id TO buyer_id;", selected_urn=None
+        )
+
+
+@pytest.mark.asyncio
+async def test_analyze_rejects_evidence_for_a_different_target() -> None:
+    orchestrator = AnalysisOrchestrator(
+        InconsistentFixtureGateway(FIXTURE_PATH), DeterministicReportGenerator()
+    )
+
+    with pytest.raises(
+        IntegrationUnavailableError,
+        match="Gateway evidence target URN does not match authorized target",
+    ):
+        await orchestrator.analyze(
+            "ALTER TABLE commerce.orders RENAME COLUMN customer_id TO buyer_id;", selected_urn=None
+        )

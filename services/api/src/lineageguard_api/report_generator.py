@@ -78,7 +78,7 @@ class DeterministicReportGenerator:
                     "text": f"{asset.name} is {asset.hop} hop(s) downstream.",
                     "evidence_urns": [asset.urn],
                 }
-                for asset in evidence.affected_assets
+                for asset in sorted(evidence.affected_assets, key=lambda asset: asset.urn)
             ],
             **templates,
             "recommended_reviewers": owners,

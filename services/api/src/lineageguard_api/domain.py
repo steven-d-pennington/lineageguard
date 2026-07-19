@@ -1,5 +1,5 @@
 from enum import StrEnum
-from typing import Self
+from typing import Literal, Self
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -104,8 +104,31 @@ class Assessment(BaseModel):
     unknowns: list[str]
     evidence: EvidenceBundle
 
+    @model_validator(mode="after")
+    def claims_reference_collected_evidence(self) -> Self:
+        allowed_urns = {self.target_urn, *(asset.urn for asset in self.evidence.affected_assets)}
+        for claim in self.claims:
+            for evidence_urn in claim.evidence_urns:
+                if not evidence_urn.strip() or evidence_urn not in allowed_urns:
+                    raise ValueError(
+                        "claim evidence URNs must be nonblank and reference the target "
+                        "or an affected asset"
+                    )
+        return self
+
 
 class AnalyzeResult(BaseModel):
-    status: str
+    status: Literal["complete", "needs_asset_confirmation"]
     candidates: list[AssetCandidate] = Field(default_factory=list)
     assessment: Assessment | None = None
+
+    @model_validator(mode="after")
+    def result_shape_matches_status(self) -> Self:
+        if self.status == "complete":
+            if self.assessment is None:
+                raise ValueError("complete results require an assessment")
+            if self.candidates:
+                raise ValueError("complete results cannot include candidates")
+        elif self.assessment is not None:
+            raise ValueError("needs_asset_confirmation results cannot include an assessment")
+        return self

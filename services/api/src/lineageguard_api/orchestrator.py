@@ -1,7 +1,7 @@
 from uuid import uuid4
 
 from lineageguard_api.domain import AnalyzeResult, Assessment
-from lineageguard_api.errors import AssetNotFoundError
+from lineageguard_api.errors import AssetNotFoundError, IntegrationUnavailableError
 from lineageguard_api.gateway import DataHubGateway
 from lineageguard_api.migration_parser import parse_migration
 from lineageguard_api.report_generator import ReportGenerator
@@ -25,6 +25,11 @@ class AnalysisOrchestrator:
 
         target_urn = selected_urn or candidates[0].urn
         evidence = await self.gateway.collect_evidence(target_urn, change)
+        if evidence.target_urn != target_urn:
+            raise IntegrationUnavailableError(
+                "Gateway evidence target URN does not match authorized target: "
+                f"expected {target_urn}, got {evidence.target_urn}"
+            )
         score_card = score(change, evidence)
         narrative = await self.reports.generate(change, evidence, score_card)
         assessment = Assessment(
