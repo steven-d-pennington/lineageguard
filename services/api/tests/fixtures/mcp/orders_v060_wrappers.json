@@ -1,0 +1,21 @@
+{
+  "search": {
+    "searchResults": [
+      {"entity": {"urn": "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.commerce.orders,PROD)", "name": "orders", "platform": "postgres", "database": "northstar", "qualifiedName": "northstar.commerce.orders"}},
+      {"entity": {"urn": "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.archive.orders,PROD)", "name": "orders", "platform": "postgres", "database": "northstar", "qualifiedName": "northstar.archive.orders"}}
+    ]
+  },
+  "get_lineage": {"downstreams": {"searchResults": [
+    {"entity": {"urn": "urn:li:dataset:(urn:li:dataPlatform:dbt,northstar.analytics.order_facts,PROD)", "name": "order_facts", "entityType": "dataset", "ownerNames": ["Analytics Engineering"], "qualityChecks": ["not_null_order_total"], "critical": true, "matchedField": "order_total"}, "degree": 1},
+    {"entity": {"urn": "urn:li:dashboard:(looker,northstar.executive_revenue)", "name": "Executive Revenue Dashboard", "entityType": "dashboard", "ownerNames": ["Finance"], "qualityChecks": ["freshness_24h"], "critical": true}, "degree": 2},
+    {"entity": {"urn": "urn:li:mlModel:(mlflow,northstar.churn_predictor)", "name": "Churn Predictor", "entityType": "mlModel", "ownerNames": ["Machine Learning"]}, "degree": 2}
+  ]}},
+  "get_entities": {"result": [
+    {"urn": "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.commerce.orders,PROD)", "name": "northstar.commerce.orders", "entityType": "dataset", "relatedDocuments": {"documents": [{"urn": "urn:li:document:lineageguard-assessment-1"}]}},
+    {"urn": "urn:li:dataset:(urn:li:dataPlatform:dbt,northstar.analytics.order_facts,PROD)", "name": "order_facts", "entityType": "dataset"},
+    {"urn": "urn:li:dashboard:(looker,northstar.executive_revenue)", "name": "Executive Revenue Dashboard", "entityType": "dashboard"},
+    {"urn": "urn:li:mlModel:(mlflow,northstar.churn_predictor)", "name": "Churn Predictor", "entityType": "mlModel"}
+  ]},
+  "list_schema_fields": {"fields": [{"fieldPath": "order_total", "nativeDataType": "numeric(12,2)"}]},
+  "search_documents": {"searchResults": [{"entity": {"urn": "urn:li:document:lineageguard-assessment-1"}}]}
+}

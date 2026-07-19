@@ -42,8 +42,9 @@ class McpDataHubGateway:
         candidates = [
             candidate
             for item in _search_items(payload)
-            if (candidate := _candidate_from_search_result(item)) is not None
-            and _candidate_matches_table(candidate, table)
+            if _candidate_matches_table(
+                candidate := _candidate_from_search_result(item), table
+            )
         ]
         exact_match = (
             table.database is not None and table.schema_name is not None and len(candidates) == 1
@@ -124,19 +125,21 @@ class McpDataHubGateway:
 
 
 def _search_items(payload: Mapping[str, object]) -> list[Mapping[str, object]]:
-    return _search_result_entities(payload.get("searchResults")) or _object_list(
-        payload, "entities", "results"
-    )
+    if "searchResults" in payload:
+        return _search_result_entities(payload["searchResults"], "search")
+    return _required_object_list(payload, "search", "entities", "results")
 
 
 def _lineage_items(payload: Mapping[str, object]) -> list[Mapping[str, object]]:
-    downstreams = payload.get("downstreams")
-    if isinstance(downstreams, Mapping):
+    if "downstreams" in payload:
+        downstreams = payload["downstreams"]
+        if not isinstance(downstreams, Mapping):
+            raise IntegrationUnavailableError("DataHub MCP lineage container is invalid.")
         items: list[Mapping[str, object]] = []
-        for result in _object_list(downstreams, "searchResults"):
+        for result in _required_object_list(downstreams, "lineage", "searchResults"):
             entity = result.get("entity")
             if not isinstance(entity, Mapping):
-                continue
+                raise IntegrationUnavailableError("DataHub MCP lineage item is invalid.")
             item = dict(entity)
             if "degree" in result:
                 item["hop"] = result["degree"]
@@ -145,7 +148,7 @@ def _lineage_items(payload: Mapping[str, object]) -> list[Mapping[str, object]]:
                     item[key] = result[key]
             items.append(item)
         return items
-    return _object_list(payload, "lineage", "entities", "results")
+    return _required_object_list(payload, "lineage", "lineage", "entities", "results")
 
 
 def _object_list(payload: Mapping[str, object], *keys: str) -> list[Mapping[str, object]]:
@@ -158,18 +161,35 @@ def _object_list(payload: Mapping[str, object], *keys: str) -> list[Mapping[str,
     return []
 
 
-def _search_result_entities(value: object) -> list[Mapping[str, object]]:
+def _required_object_list(
+    payload: Mapping[str, object], container_name: str, *keys: str
+) -> list[Mapping[str, object]]:
+    for key in keys:
+        if key not in payload:
+            continue
+        value = payload[key]
+        if isinstance(value, list):
+            if all(isinstance(item, Mapping) for item in value):
+                return list(value)
+        elif isinstance(value, Mapping):
+            if all(isinstance(item, Mapping) for item in value.values()):
+                return list(value.values())
+        raise IntegrationUnavailableError(f"DataHub MCP {container_name} container is invalid.")
+    raise IntegrationUnavailableError(f"DataHub MCP {container_name} container is missing.")
+
+
+def _search_result_entities(value: object, container_name: str) -> list[Mapping[str, object]]:
     if not isinstance(value, list):
-        return []
-    return [
-        entity
-        for result in value
-        if isinstance(result, Mapping)
-        if isinstance(entity := result.get("entity"), Mapping)
-    ]
+        raise IntegrationUnavailableError(f"DataHub MCP {container_name} container is invalid.")
+    entities: list[Mapping[str, object]] = []
+    for result in value:
+        if not isinstance(result, Mapping) or not isinstance(entity := result.get("entity"), Mapping):
+            raise IntegrationUnavailableError(f"DataHub MCP {container_name} item is invalid.")
+        entities.append(entity)
+    return entities
 
 
-def _candidate_from_search_result(item: Mapping[str, object]) -> AssetCandidate | None:
+def _candidate_from_search_result(item: Mapping[str, object]) -> AssetCandidate:
     urn = _text(item, "urn")
     properties = item.get("properties")
     name = _text(item, "name") or (_text(properties, "name") if isinstance(properties, Mapping) else None)
@@ -185,7 +205,7 @@ def _candidate_from_search_result(item: Mapping[str, object]) -> AssetCandidate 
         database = database or (qualified_parts[0] if len(qualified_parts) >= 3 else None)
         name = name or qualified_parts[-1]
     if not all((urn, name, platform, database, qualified_name)):
-        return None
+        raise IntegrationUnavailableError("DataHub MCP search candidate identity is incomplete.")
     return AssetCandidate(
         urn=urn,
         name=name,
@@ -208,7 +228,7 @@ def _candidate_matches_table(candidate: AssetCandidate, table: TableRef) -> bool
 
 def _entities_by_urn(payload: Mapping[str, object]) -> dict[str, Mapping[str, object]]:
     entities: dict[str, Mapping[str, object]] = {}
-    for entity in _object_list(payload, "entities", "results", "result", "data"):
+    for entity in _required_object_list(payload, "get_entities", "entities", "results", "result", "data"):
         urn = _text(entity, "urn")
         if urn:
             entities[urn] = entity
@@ -257,7 +277,7 @@ def _target_field_type(
 ) -> FieldTypeEvidence | None:
     if change.kind is ChangeKind.ADD_COLUMN or payload is None:
         return None
-    fields = _object_list(payload, "fields", "schemaFields", "results")
+    fields = _required_object_list(payload, "schema fields", "fields", "schemaFields", "results")
     if not fields:
         return None
     requested = [
@@ -268,13 +288,22 @@ def _target_field_type(
     ]
     if not requested:
         raise IntegrationUnavailableError("DataHub MCP target field type contradicted the requested field.")
-    field = requested[0]
-    field_name = _text(field, "name", "fieldName", "fieldPath")
-    data_type = _text(field, "type", "dataType", "data_type", "nativeDataType")
-    supplied_source = _text(field, "sourceUrn", "source_urn")
-    if field_name is None or data_type is None or (supplied_source is not None and supplied_source != urn):
+    evidence: list[tuple[str, str, str]] = []
+    for field in requested:
+        field_name = _text(field, "name", "fieldName", "fieldPath")
+        data_type = _text(field, "type", "dataType", "data_type", "nativeDataType")
+        supplied_source = _text(field, "sourceUrn", "source_urn") or urn
+        if field_name is None or data_type is None or supplied_source != urn:
+            raise IntegrationUnavailableError("DataHub MCP target field type evidence is contradictory.")
+        evidence.append((field_name, data_type, supplied_source))
+    identities = {(name.casefold(), data_type.casefold(), source) for name, data_type, source in evidence}
+    if len(identities) != 1:
         raise IntegrationUnavailableError("DataHub MCP target field type evidence is contradictory.")
-    return FieldTypeEvidence(field_name=field_name, data_type=data_type, source_urn=urn)
+    return FieldTypeEvidence(
+        field_name=change.column,
+        data_type=min((data_type for _name, data_type, _source in evidence), key=str.casefold),
+        source_urn=urn,
+    )
 
 
 def _optional_schema_field_payload(entity: Mapping[str, object]) -> Mapping[str, object] | None:
@@ -296,9 +325,10 @@ def _related_document_urns(
         )
         if (urn := _text(document, "urn", "documentUrn", "document_urn")) is not None
     }
-    documents = _search_result_entities(payload.get("searchResults")) or _object_list(
-        payload, "documents", "results", "entities"
-    )
+    if "searchResults" in payload:
+        documents = _search_result_entities(payload["searchResults"], "search_documents")
+    else:
+        documents = _required_object_list(payload, "search_documents", "documents", "results", "entities")
     for document in documents:
         related = _text_list(
             document,

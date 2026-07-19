@@ -1,11 +1,15 @@
+import json
 from pathlib import Path
 
+import httpx
 import pytest
 from pydantic import ValidationError
 
+from lineageguard_api.app import create_app
 from lineageguard_api.domain import FieldTypeEvidence, TypeChangeClassification
 from lineageguard_api.errors import AssetNotFoundError, IntegrationUnavailableError
 from lineageguard_api.fixture_gateway import FixtureDataHubGateway
+from lineageguard_api.mcp_client import McpToolClient
 from lineageguard_api.mcp_gateway import McpDataHubGateway
 from lineageguard_api.orchestrator import AnalysisOrchestrator
 from lineageguard_api.report_generator import DeterministicReportGenerator
@@ -14,6 +18,7 @@ from lineageguard_api.report_generator import DeterministicReportGenerator
 FIXTURE_PATH = Path("tests/fixtures/northstar_context.json")
 ORDERS_URN = "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.commerce.orders,PROD)"
 ARCHIVE_ORDERS_URN = "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.archive.orders,PROD)"
+MCP_FIXTURES = Path("tests/fixtures/mcp")
 
 
 def service() -> AnalysisOrchestrator:
@@ -60,6 +65,37 @@ class MissingTypeFixtureGateway(FixtureDataHubGateway):
     async def collect_evidence(self, urn: str, *args: object):  # type: ignore[no-untyped-def]
         evidence = await super().collect_evidence(urn, *args)  # type: ignore[arg-type]
         return evidence.model_copy(update={"target_field_type": None})
+
+
+class McpFixtureTools:
+    def __init__(self, responses: dict[str, dict]) -> None:
+        self.responses = responses
+
+    def has_tool(self, name: str) -> bool:
+        return name in self.responses
+
+    async def call(self, name: str, _arguments: dict) -> dict:
+        return self.responses[name]
+
+
+def mcp_service(lineage: str, fields: str = "orders_fields.json") -> AnalysisOrchestrator:
+    def read(name: str) -> dict:
+        return json.loads((MCP_FIXTURES / name).read_text(encoding="utf-8"))
+
+    return AnalysisOrchestrator(
+        McpDataHubGateway(
+            McpFixtureTools(
+                {
+                    "search": read("search_orders.json"),
+                    "get_lineage": read(lineage),
+                    "get_entities": read("orders_entity.json"),
+                    "list_schema_fields": read(fields),
+                    "search_documents": read("orders_history.json"),
+                }
+            )
+        ),
+        DeterministicReportGenerator(),
+    )
 
 
 @pytest.mark.asyncio
@@ -129,6 +165,40 @@ async def test_analyze_missing_type_evidence_remains_unknown_without_copying_old
     assert result.assessment.score.type_change_classification is TypeChangeClassification.UNKNOWN
 
 
+@pytest.mark.asyncio
+async def test_mcp_duplicate_and_permuted_lineage_produce_identical_score_inputs_and_claims() -> None:
+    sql = "ALTER TABLE commerce.orders ALTER COLUMN order_total TYPE numeric(8,2);"
+    duplicate = await mcp_service("orders_lineage_duplicate.json").analyze(sql, selected_urn=None)
+    permuted = await mcp_service("orders_lineage.json").analyze(sql, selected_urn=None)
+
+    assert duplicate.assessment is not None
+    assert permuted.assessment is not None
+    assert duplicate.assessment.evidence == permuted.assessment.evidence
+    assert duplicate.assessment.score == permuted.assessment.score
+    assert duplicate.assessment.claims == permuted.assessment.claims
+
+
+@pytest.mark.asyncio
+async def test_mcp_missing_type_evidence_completes_over_the_route_without_503() -> None:
+    app = create_app()
+    app.state.orchestrator = mcp_service(
+        "orders_lineage.json", fields="orders_fields_missing_type.json"
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/api/assessments/analyze",
+            json={"sql": "ALTER TABLE commerce.orders ALTER COLUMN order_total TYPE numeric(8,2);"},
+        )
+
+    assert response.status_code == 200
+    payload = response.json()["assessment"]
+    assert "old_type" not in payload["change"]
+    assert payload["score"]["type_change_classification"] == "unknown"
+
+
 def test_create_app_mcp_mode_never_constructs_the_fixture_gateway(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -150,6 +220,92 @@ def test_create_app_mcp_mode_never_constructs_the_fixture_gateway(
     assert isinstance(app.state.orchestrator.gateway.tools, FakeMcpToolClient)
     assert app.state.orchestrator.gateway.tools.config.env["TOOLS_IS_MUTATION_ENABLED"] == "true"
     assert app.state.orchestrator.gateway.tools.config.env["SAVE_DOCUMENT_TOOL_ENABLED"] == "true"
+
+
+@pytest.mark.asyncio
+async def test_mcp_lifespan_discovers_and_requires_core_and_enabled_mutation_tools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lineageguard_api import app as app_module
+
+    class FakeMcpToolClient:
+        instances: list["FakeMcpToolClient"] = []
+
+        def __init__(self, config: object) -> None:
+            self.config = config
+            self.refresh_calls = 0
+            self.available = McpToolClient.CORE_READ_TOOLS | McpToolClient.MUTATION_TOOLS
+            self.__class__.instances.append(self)
+
+        async def refresh_tools(self) -> set[str]:
+            self.refresh_calls += 1
+            return self.available
+
+        def has_tool(self, name: str) -> bool:
+            return name in self.available
+
+    monkeypatch.setenv("LINEAGEGUARD_GATEWAY_MODE", "mcp")
+    monkeypatch.setattr(app_module, "McpToolClient", FakeMcpToolClient)
+    app = app_module.create_app()
+
+    async with app.router.lifespan_context(app):
+        assert FakeMcpToolClient.instances[0].refresh_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_mcp_lifespan_rejects_missing_required_or_unavailable_discovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lineageguard_api import app as app_module
+
+    class FakeMcpToolClient:
+        available: set[str] = set()
+        fail: Exception | None = None
+
+        def __init__(self, config: object) -> None:
+            self.config = config
+
+        async def refresh_tools(self) -> set[str]:
+            if self.__class__.fail is not None:
+                raise self.__class__.fail
+            return self.__class__.available
+
+        def has_tool(self, name: str) -> bool:
+            return name in self.available
+
+    monkeypatch.setenv("LINEAGEGUARD_GATEWAY_MODE", "mcp")
+    monkeypatch.setattr(app_module, "McpToolClient", FakeMcpToolClient)
+    FakeMcpToolClient.available = set(McpToolClient.CORE_READ_TOOLS)
+    app = app_module.create_app()
+
+    with pytest.raises(IntegrationUnavailableError, match="missing required tools"):
+        async with app.router.lifespan_context(app):
+            pass
+
+    FakeMcpToolClient.available = McpToolClient.CORE_READ_TOOLS | McpToolClient.MUTATION_TOOLS
+    FakeMcpToolClient.fail = OSError("stdio unavailable")
+    app = app_module.create_app()
+    with pytest.raises(IntegrationUnavailableError, match="discovery failed"):
+        async with app.router.lifespan_context(app):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_fixture_lifespan_does_not_construct_or_discover_mcp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lineageguard_api import app as app_module
+
+    class UnexpectedMcpToolClient:
+        def __init__(self, _config: object) -> None:
+            raise AssertionError("fixture mode must not construct MCP")
+
+    monkeypatch.setenv("LINEAGEGUARD_GATEWAY_MODE", "fixture")
+    monkeypatch.setattr(app_module, "McpToolClient", UnexpectedMcpToolClient)
+    app = app_module.create_app()
+
+    async with app.router.lifespan_context(app):
+        assert isinstance(app.state.orchestrator.gateway, FixtureDataHubGateway)
 
 
 @pytest.mark.asyncio

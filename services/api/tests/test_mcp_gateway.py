@@ -213,42 +213,7 @@ async def test_history_is_empty_when_document_search_is_not_discovered() -> None
 
 @pytest.mark.asyncio
 async def test_decodes_recorded_v060_structured_response_wrappers() -> None:
-    search_items = payload("search_orders.json")["entities"]
-    lineage_items = payload("orders_lineage.json")["lineage"]
-    entity_items = json.loads(json.dumps(payload("orders_entity.json")["entities"]))
-    entity_items[0]["relatedDocuments"] = {
-        "documents": [{"urn": "urn:li:document:lineageguard-assessment-1"}]
-    }
-    tools = RecordingTools(
-        {
-            "search": {"searchResults": [{"entity": item} for item in search_items]},
-            "get_lineage": {
-                "downstreams": {
-                    "searchResults": [
-                        {"entity": item, "degree": item["hop"]} for item in lineage_items
-                    ]
-                }
-            },
-            "get_entities": {"result": entity_items},
-            "list_schema_fields": {
-                "fields": [
-                    {
-                        "fieldPath": "order_total",
-                        "nativeDataType": "numeric(12,2)",
-                    }
-                ]
-            },
-            "search_documents": {
-                "searchResults": [
-                    {
-                        "entity": {
-                            "urn": "urn:li:document:lineageguard-assessment-1",
-                        }
-                    }
-                ]
-            },
-        }
-    )
+    tools = RecordingTools(payload("orders_v060_wrappers.json"))
 
     candidates = await McpDataHubGateway(tools).search_assets(
         TableRef(database="northstar", schema="commerce", name="orders")
@@ -261,3 +226,58 @@ async def test_decodes_recorded_v060_structured_response_wrappers() -> None:
         field_name="order_total", data_type="numeric(12,2)", source_urn=TARGET_URN
     )
     assert evidence.prior_assessment_urns == ["urn:li:document:lineageguard-assessment-1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool", "invalid_payload"),
+    [
+        ("search", {"entities": "not-a-list"}),
+        ("get_lineage", {"downstreams": {"searchResults": "not-a-list"}}),
+        ("get_entities", {"result": "not-a-list"}),
+        ("list_schema_fields", {"fields": "not-a-list"}),
+        ("search_documents", {"searchResults": "not-a-list"}),
+    ],
+)
+async def test_malformed_required_response_containers_fail_closed(
+    tool: str, invalid_payload: dict
+) -> None:
+    responses = recorded_payloads(lineage="orders_lineage.json")
+    responses[tool] = invalid_payload
+    gateway = McpDataHubGateway(RecordingTools(responses))
+
+    with pytest.raises(IntegrationUnavailableError, match="container"):
+        if tool == "search":
+            await gateway.search_assets(TableRef(name="orders"))
+        else:
+            await gateway.collect_evidence(TARGET_URN, change_type_orders())
+
+
+@pytest.mark.asyncio
+async def test_malformed_search_candidate_identity_fails_closed() -> None:
+    gateway = McpDataHubGateway(
+        RecordingTools({"search": {"entities": [{"urn": "urn:missing-identity"}]}})
+    )
+
+    with pytest.raises(IntegrationUnavailableError, match="candidate identity"):
+        await gateway.search_assets(TableRef(name="orders"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_duplicate_requested_field_type_conflicts_fail_closed_independent_of_order(
+    reverse: bool,
+) -> None:
+    fields = [
+        {"name": "order_total", "type": "numeric(12,2)", "sourceUrn": TARGET_URN},
+        {"name": "ORDER_TOTAL", "type": "numeric(8,2)", "sourceUrn": TARGET_URN},
+    ]
+    if reverse:
+        fields.reverse()
+    responses = recorded_payloads(lineage="orders_lineage.json")
+    responses["list_schema_fields"] = {"fields": fields}
+
+    with pytest.raises(IntegrationUnavailableError, match="target field type"):
+        await McpDataHubGateway(RecordingTools(responses)).collect_evidence(
+            TARGET_URN, change_type_orders()
+        )

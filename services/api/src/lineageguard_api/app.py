@@ -1,3 +1,7 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
+
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
@@ -16,10 +20,39 @@ from lineageguard_api.routes.health import router as health_router
 from lineageguard_api.settings import Settings
 
 
+MCP_STARTUP_REQUIRED_TOOLS = McpToolClient.required_tools(
+    mutation_enabled=True,
+    save_document_enabled=True,
+    document_exists=False,
+)
+
+
+def _mcp_lifespan(tools: Any):
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            available = await tools.refresh_tools()
+            if not isinstance(available, set) or not all(isinstance(name, str) for name in available):
+                raise IntegrationUnavailableError("DataHub MCP discovery returned an invalid tool set.")
+            missing = sorted(MCP_STARTUP_REQUIRED_TOOLS - available)
+            if missing:
+                raise IntegrationUnavailableError(
+                    f"DataHub MCP discovery missing required tools: {', '.join(missing)}."
+                )
+        except IntegrationUnavailableError:
+            raise
+        except Exception as exc:
+            raise IntegrationUnavailableError(f"DataHub MCP discovery failed: {exc}") from exc
+        yield
+
+    return lifespan
+
+
 def create_app() -> FastAPI:
     settings = Settings()
     if settings.gateway_mode == "fixture":
         gateway = FixtureDataHubGateway(settings.fixture_path)
+        lifespan = None
     elif settings.gateway_mode == "mcp":
         try:
             mcp_env = {
@@ -38,6 +71,7 @@ def create_app() -> FastAPI:
                     )
                 )
             )
+            lifespan = _mcp_lifespan(gateway.tools)
         except Exception as exc:
             raise IntegrationUnavailableError(f"DataHub MCP construction failed: {exc}") from exc
     else:
@@ -46,7 +80,7 @@ def create_app() -> FastAPI:
             "Supported modes are fixture and mcp."
         )
 
-    app = FastAPI(title="LineageGuard API", version="0.1.0")
+    app = FastAPI(title="LineageGuard API", version="0.1.0", lifespan=lifespan)
     app.state.settings = settings
     app.state.orchestrator = AnalysisOrchestrator(
         gateway, DeterministicReportGenerator()
