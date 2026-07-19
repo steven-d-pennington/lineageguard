@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "vitest"
+    "test": "vitest --run --"
   },
   "dependencies": {
     "@fontsource/barlow-condensed": "^5.3.0",
