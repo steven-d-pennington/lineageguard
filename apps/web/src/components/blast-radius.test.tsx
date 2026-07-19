@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
 
 import type { Assessment } from "@/lib/contracts";
@@ -17,30 +17,29 @@ function asset(name: string, entity_type: string, hop: number, urn: string, crit
   return { urn, name, entity_type, hop, owner_names: [], quality_checks: [], critical };
 }
 
-it("groups a scrambled response by reported distance with deterministic code-point ordering", () => {
-  const assets = [
-    asset("order_health", "dataset", 2, "urn:6"),
-    asset("Churn Predictor", "ml_model", 3, "urn:7"),
-    asset("Executive Revenue Dashboard", "dashboard", 2, "urn:4"),
-    asset("customer_orders", "dataset", 1, "urn:1"),
-    asset("monthly_revenue", "dataset", 2, "urn:5"),
-    asset("Customer Retention Dashboard", "dashboard", 2, "urn:3"),
-    asset("order_facts", "dataset", 1, "urn:2"),
-  ];
-  const { container } = render(<BlastRadius targetName="commerce.orders" assets={assets} />);
+it("groups a scrambled canonical response by reported distance with deterministic code-point ordering", () => {
+  const assets = [...heroAssessment.evidence.affected_assets].reverse();
+  render(<BlastRadius targetName={heroAssessment.evidence.target_name} assets={assets} />);
 
-  expect([...container.querySelectorAll(".asset-name")].map((node) => node.textContent)).toEqual([
-    "customer_orders",
-    "order_facts",
-    "Customer Retention Dashboard",
-    "Executive Revenue Dashboard",
-    "monthly_revenue",
-    "order_health",
-    "Churn Predictor",
+  const affectedAssets = screen.getByRole("list", { name: "Affected assets" });
+  expect(
+    within(affectedAssets)
+      .getAllByRole("listitem")
+      .filter((item) => item.classList.contains("asset-row"))
+      .map((item) => item.querySelector(".asset-name")?.textContent),
+  ).toEqual([
+    "orders",
+    "customer_health",
+    "orders_daily",
+    "Orders overview",
+    "revenue_daily",
+    "Revenue overview",
+    "customer-risk",
   ]);
+  expect(screen.getByRole("heading", { name: "Hop not reported (1)" })).toBeVisible();
   expect(screen.getByRole("heading", { name: "1 hop downstream (2)" })).toBeVisible();
-  expect(screen.getByRole("heading", { name: "2 hops downstream (4)" })).toBeVisible();
-  expect(screen.getByRole("heading", { name: "3 hops downstream (1)" })).toBeVisible();
+  expect(screen.getByRole("heading", { name: "2 hops downstream (2)" })).toBeVisible();
+  expect(screen.getByRole("heading", { name: "3 hops downstream (2)" })).toBeVisible();
 });
 
 it("exposes every affected asset, the changed source, and criticality without requiring the ruler", () => {
