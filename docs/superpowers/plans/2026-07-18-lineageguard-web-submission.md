@@ -445,7 +445,7 @@ git commit -m "feat: present evidence-backed migration risk"
 
 **Interfaces:**
 - Consumes: target name and `Asset[]` with `hop`, `entity_type`, and criticality.
-- Produces: semantic text list plus `aria-hidden` SVG trace; selected asset callback.
+- Produces: semantic text list plus an `aria-hidden` SVG distance ruler.
 
 - [ ] **Step 1: Write a failing accessibility and content test**
 
@@ -461,13 +461,20 @@ it("exposes every graph node without requiring the SVG", () => {
   render(<BlastRadius targetName={heroAssessment.evidence.target_name} assets={heroAssessment.evidence.affected_assets} />);
   expect(screen.getByRole("list", { name: "Affected assets" })).toBeVisible();
   for (const asset of heroAssessment.evidence.affected_assets) expect(screen.getByText(asset.name)).toBeVisible();
-  expect(document.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
+  expect(screen.getByText(/connections between individual assets were not returned/i)).toBeVisible();
+  expect(document.querySelector(".blast-radius svg")).toHaveAttribute("aria-hidden", "true");
 });
 ```
 
-- [ ] **Step 2: Implement deterministic graph layout**
+- [ ] **Step 2: Implement a deterministic reported-distance layout**
 
-Group assets by `hop`, sort each group by `entity_type` then name, calculate fixed x positions within each hop column, and render cubic SVG paths from the target to hop 1 and from each hop to the next. Do not add a graph-layout dependency for a graph of fewer than 20 nodes.
+The API returns a canonical flat descendant set and each asset's reported `hop`; it
+does not return parent/child adjacency. Name the view `Affected assets by reported
+lineage distance`, show the changed source separately, and never fabricate
+node-to-node edges or call descendants business outcomes. Sort by `hop` ascending,
+then code-point comparisons of lowercase entity type, lowercase name, original name,
+and URN. Group headings are `1 hop downstream (n)`, `2 hops downstream (n)`, and
+`Hop not reported (n)` for hop zero.
 
 ```tsx
 // public interface of blast-radius.tsx
@@ -477,18 +484,27 @@ import { assetSchema } from "@/lib/contracts";
 type Asset = z.infer<typeof assetSchema>;
 
 export function BlastRadius({ targetName, assets }: { targetName: string; assets: Asset[] }) {
-  const groups = [...assets].sort((a, b) => a.hop - b.hop || a.entity_type.localeCompare(b.entity_type) || a.name.localeCompare(b.name)).reduce<Map<number, Asset[]>>((map, asset) => { const group = map.get(asset.hop) ?? []; group.push(asset); map.set(asset.hop, group); return map; }, new Map());
+  const compare = (left: string, right: string) => left < right ? -1 : left > right ? 1 : 0;
+  const groups = [...assets].sort((a, b) => a.hop - b.hop || compare(a.entity_type.toLowerCase(), b.entity_type.toLowerCase()) || compare(a.name.toLowerCase(), b.name.toLowerCase()) || compare(a.name, b.name) || compare(a.urn, b.urn)).reduce<Map<number, Asset[]>>((map, asset) => { const group = map.get(asset.hop) ?? []; group.push(asset); map.set(asset.hop, group); return map; }, new Map());
   return <section aria-labelledby="blast-radius-title" className="blast-radius">
-    <header><p>DataHub lineage</p><h2 id="blast-radius-title">Blast radius</h2></header>
-    <svg aria-hidden="true" viewBox="0 0 1000 420">{/* derived paths and labeled node rectangles */}</svg>
-    <ol aria-label="Affected assets" className="asset-list">{[...groups.values()].flat().map((asset) => <li key={asset.urn}><span>{asset.entity_type}</span>{asset.name}<small>Hop {asset.hop}</small></li>)}</ol>
+    <header><p>DataHub lineage</p><h2 id="blast-radius-title">Affected assets by reported lineage distance</h2></header>
+    <p>Connections between individual assets were not returned.</p>
+    <svg aria-hidden="true" focusable="false" viewBox="0 0 1000 420">{/* source marker, labelled hop columns, independent asset marks; no edges */}</svg>
+    <ol aria-label="Affected assets" className="asset-list">{[...groups.values()].flat().map((asset) => <li key={asset.urn}><span>{asset.entity_type}</span>{asset.name}{asset.critical && <strong>Critical</strong>}<small>{asset.hop === 0 ? "Hop not reported" : `Hop ${asset.hop}`}</small></li>)}</ol>
   </section>;
 }
 ```
 
 - [ ] **Step 3: Style the trace as the single signature element**
 
-Use blueprint-blue 2 px paths, square node corners, mono entity labels, and a fault-red terminal marker for critical assets. Animate only path reveal after analysis completion; keep all other result content static. At widths below 720 px, hide the SVG and make the semantic list the primary display.
+Use blueprint-blue 2 px rules, square node corners, mono entity labels, and a
+fault-red marker plus textual `Critical` label for critical assets. The SVG is a
+static, non-interactive distance ruler: no paths, arrowheads, animation, tab stops,
+or click handlers. The semantic grouped list is authoritative. At widths below
+720 px, hide the SVG and make the list full width; wrap long identifiers and set
+zero minimum inline sizes to prevent horizontal overflow. Test scrambled-input
+sort/group order, all seven fixture assets, target label, critical text, empty state,
+the no-edge explanation, scoped SVG accessibility, and browser behavior at 360 px.
 
 - [ ] **Step 4: Run tests and commit**
 
