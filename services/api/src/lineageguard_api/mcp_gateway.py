@@ -245,9 +245,7 @@ def _search_result_entities(value: object, container_name: str) -> list[Mapping[
 def _candidate_from_search_result(
     item: Mapping[str, object], entity: Mapping[str, object]
 ) -> AssetCandidate:
-    urn = _text(item, "urn")
-    properties = item.get("properties")
-    name = _text(item, "name") or (_text(properties, "name") if isinstance(properties, Mapping) else None)
+    urn = _required_text(item, "urn", "search result")
     platform_value = item.get("platform")
     entity_platform = entity.get("platform")
     platform = (
@@ -256,21 +254,17 @@ def _candidate_from_search_result(
         or (_text(entity_platform, "name") if isinstance(entity_platform, Mapping) else None)
         or _platform_from_urn(urn)
     )
-    schema_metadata = entity.get("schemaMetadata")
-    qualified_name = _text(item, "qualifiedName", "qualified_name") or (
-        _text(schema_metadata, "name") if isinstance(schema_metadata, Mapping) else None
-    )
-    database = _text(item, "database")
-    if qualified_name is None and database is not None:
-        schema = _text(item, "schema", "schemaName")
-        if schema and name:
-            qualified_name = f"{database}.{schema}.{name}"
-    if qualified_name is not None:
-        qualified_parts = qualified_name.split(".")
-        database = database or (qualified_parts[0] if len(qualified_parts) >= 3 else None)
-        name = name or qualified_parts[-1]
-    if not all((urn, name, platform, database, qualified_name)):
+    qualified_name = _database_qualified_entity_name(entity)
+    if qualified_name is None or platform is None:
         raise IntegrationUnavailableError("DataHub MCP search candidate identity is incomplete.")
+    qualified_parts = qualified_name.split(".")
+    name = qualified_parts[-1]
+    database = qualified_parts[0]
+    for summary_name in _search_summary_names(item):
+        if not _equivalent_candidate_names(summary_name, qualified_name):
+            raise IntegrationUnavailableError(
+                f"Conflicting search candidate identity for fetched entity {urn}: name differs."
+            )
     return AssetCandidate(
         urn=urn,
         name=name,
@@ -279,6 +273,37 @@ def _candidate_from_search_result(
         qualified_name=qualified_name,
         exact_match=False,
     )
+
+
+def _database_qualified_entity_name(entity: Mapping[str, object]) -> str | None:
+    schema_metadata = entity.get("schemaMetadata")
+    candidates = (
+        _text(schema_metadata, "name") if isinstance(schema_metadata, Mapping) else None,
+        _text(entity, "qualifiedName", "qualified_name"),
+        _text(entity, "name"),
+    )
+    for candidate in candidates:
+        if candidate is not None and len(candidate.split(".")) >= 3:
+            return candidate
+    return None
+
+
+def _search_summary_names(item: Mapping[str, object]) -> list[str]:
+    properties = item.get("properties")
+    names = [
+        _text(item, "name"),
+        _text(item, "qualifiedName", "qualified_name"),
+        _text(properties, "name", "qualifiedName", "qualified_name")
+        if isinstance(properties, Mapping)
+        else None,
+    ]
+    return [name for name in names if name is not None]
+
+
+def _equivalent_candidate_names(summary_name: str, qualified_name: str) -> bool:
+    if summary_name.casefold() == qualified_name.casefold():
+        return True
+    return "." not in summary_name and summary_name.casefold() == qualified_name.rsplit(".", 1)[-1].casefold()
 
 
 def _candidate_matches_table(candidate: AssetCandidate, table: TableRef) -> bool:

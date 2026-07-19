@@ -18,6 +18,10 @@ from lineageguard_api.scoring import score
 
 FIXTURES = Path(__file__).parent / "fixtures" / "mcp"
 TARGET_URN = "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.commerce.orders,PROD)"
+ACCEPTANCE_TARGET_URN = (
+    "urn:li:dataset:(urn:li:dataPlatform:postgres,"
+    "northstar.analytics.lineageguard_acceptance_target,PROD)"
+)
 
 
 class RecordingTools:
@@ -123,6 +127,85 @@ async def test_search_preserves_database_exactness_and_deterministic_order() -> 
         ("search", {"query": "/q orders", "filter": "platform = postgres AND entity_type = dataset"}),
         ("get_entities", {"urns": ["urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.archive.orders,PROD)", TARGET_URN]}),
     ]
+
+
+@pytest.mark.asyncio
+async def test_search_decodes_urn_only_core_v160_acceptance_target_from_fetched_entity() -> None:
+    gateway = McpDataHubGateway(
+        RecordingTools(
+            {
+                "search": {"searchResults": [{"entity": {"urn": ACCEPTANCE_TARGET_URN}}]},
+                "get_entities": {
+                    "entities": [
+                        {
+                            "urn": ACCEPTANCE_TARGET_URN,
+                            "name": "northstar.analytics.lineageguard_acceptance_target",
+                            "platform": {"name": "postgres"},
+                        }
+                    ]
+                },
+            }
+        )
+    )
+
+    candidates = await gateway.search_assets(
+        TableRef(database="northstar", schema="analytics", name="lineageguard_acceptance_target")
+    )
+
+    assert [(candidate.name, candidate.database, candidate.qualified_name) for candidate in candidates] == [
+        ("lineageguard_acceptance_target", "northstar", "northstar.analytics.lineageguard_acceptance_target")
+    ]
+    assert candidates[0].exact_match is True
+
+
+@pytest.mark.asyncio
+async def test_search_rejects_inline_summary_that_contradicts_fetched_candidate_identity() -> None:
+    gateway = McpDataHubGateway(
+        RecordingTools(
+            {
+                "search": {
+                    "searchResults": [
+                        {"entity": {"urn": ACCEPTANCE_TARGET_URN, "properties": {"name": "archive_target"}}}
+                    ]
+                },
+                "get_entities": {
+                    "entities": [
+                        {
+                            "urn": ACCEPTANCE_TARGET_URN,
+                            "name": "northstar.analytics.lineageguard_acceptance_target",
+                            "platform": {"name": "postgres"},
+                        }
+                    ]
+                },
+            }
+        )
+    )
+
+    with pytest.raises(IntegrationUnavailableError, match="search candidate identity"):
+        await gateway.search_assets(TableRef(name="lineageguard_acceptance_target"))
+
+
+@pytest.mark.asyncio
+async def test_search_rejects_fetched_candidate_without_database_qualified_identity() -> None:
+    gateway = McpDataHubGateway(
+        RecordingTools(
+            {
+                "search": {"searchResults": [{"entity": {"urn": ACCEPTANCE_TARGET_URN}}]},
+                "get_entities": {
+                    "entities": [
+                        {
+                            "urn": ACCEPTANCE_TARGET_URN,
+                            "name": "lineageguard_acceptance_target",
+                            "platform": {"name": "postgres"},
+                        }
+                    ]
+                },
+            }
+        )
+    )
+
+    with pytest.raises(IntegrationUnavailableError, match="candidate identity is incomplete"):
+        await gateway.search_assets(TableRef(name="lineageguard_acceptance_target"))
 
 
 @pytest.mark.asyncio
