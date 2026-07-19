@@ -6,6 +6,7 @@ from pydantic import ValidationError
 from lineageguard_api.domain import FieldTypeEvidence, TypeChangeClassification
 from lineageguard_api.errors import AssetNotFoundError, IntegrationUnavailableError
 from lineageguard_api.fixture_gateway import FixtureDataHubGateway
+from lineageguard_api.mcp_gateway import McpDataHubGateway
 from lineageguard_api.orchestrator import AnalysisOrchestrator
 from lineageguard_api.report_generator import DeterministicReportGenerator
 
@@ -53,6 +54,12 @@ class WrongFieldTypeFixtureGateway(FixtureDataHubGateway):
                 )
             }
         )
+
+
+class MissingTypeFixtureGateway(FixtureDataHubGateway):
+    async def collect_evidence(self, urn: str, *args: object):  # type: ignore[no-untyped-def]
+        evidence = await super().collect_evidence(urn, *args)  # type: ignore[arg-type]
+        return evidence.model_copy(update={"target_field_type": None})
 
 
 @pytest.mark.asyncio
@@ -103,6 +110,46 @@ async def test_analyze_numeric_type_change_uses_fixture_type_evidence() -> None:
         is TypeChangeClassification.NUMERIC_NARROWING
     )
     assert any("narrow" in step.lower() for step in result.assessment.rollout_steps)
+
+
+@pytest.mark.asyncio
+async def test_analyze_missing_type_evidence_remains_unknown_without_copying_old_type() -> None:
+    orchestrator = AnalysisOrchestrator(
+        MissingTypeFixtureGateway(FIXTURE_PATH), DeterministicReportGenerator()
+    )
+
+    result = await orchestrator.analyze(
+        "ALTER TABLE commerce.orders ALTER COLUMN order_total TYPE numeric(8,2);",
+        selected_urn=None,
+    )
+
+    assert result.status == "complete"
+    assert result.assessment is not None
+    assert result.assessment.change.old_type is None
+    assert result.assessment.score.type_change_classification is TypeChangeClassification.UNKNOWN
+
+
+def test_create_app_mcp_mode_never_constructs_the_fixture_gateway(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lineageguard_api import app as app_module
+
+    class FakeMcpToolClient:
+        def __init__(self, config: object) -> None:
+            self.config = config
+
+        def has_tool(self, _name: str) -> bool:
+            return False
+
+    monkeypatch.setenv("LINEAGEGUARD_GATEWAY_MODE", "mcp")
+    monkeypatch.setattr(app_module, "McpToolClient", FakeMcpToolClient, raising=False)
+
+    app = app_module.create_app()
+
+    assert isinstance(app.state.orchestrator.gateway, McpDataHubGateway)
+    assert isinstance(app.state.orchestrator.gateway.tools, FakeMcpToolClient)
+    assert app.state.orchestrator.gateway.tools.config.env["TOOLS_IS_MUTATION_ENABLED"] == "true"
+    assert app.state.orchestrator.gateway.tools.config.env["SAVE_DOCUMENT_TOOL_ENABLED"] == "true"
 
 
 @pytest.mark.asyncio

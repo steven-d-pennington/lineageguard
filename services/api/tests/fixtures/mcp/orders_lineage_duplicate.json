@@ -1,0 +1,8 @@
+{
+  "lineage": [
+    {"urn": "urn:li:dataset:(urn:li:dataPlatform:dbt,northstar.analytics.order_facts,PROD)", "entityType": "dataset", "hop": 1, "ownerNames": ["Analytics Engineering"], "qualityChecks": ["not_null_order_total"], "critical": true, "matchedField": "order_total"},
+    {"urn": "urn:li:dashboard:(looker,northstar.executive_revenue)", "entityType": "dashboard", "hop": 2, "ownerNames": ["Finance"], "qualityChecks": ["freshness_24h"], "critical": true},
+    {"urn": "urn:li:dataset:(urn:li:dataPlatform:dbt,northstar.analytics.order_facts,PROD)", "entityType": "dataset", "hop": 2, "ownerNames": ["Data Platform"], "qualityChecks": ["volume_check"], "critical": false, "matchedField": "order_total"},
+    {"urn": "urn:li:mlModel:(mlflow,northstar.churn_predictor)", "entityType": "mlModel", "hop": 2, "ownerNames": ["Machine Learning"]}
+  ]
+}

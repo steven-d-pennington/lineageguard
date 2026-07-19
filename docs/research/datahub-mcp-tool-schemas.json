@@ -1,0 +1,121 @@
+{
+  "capture": {
+    "server": "mcp-server-datahub@0.6.0",
+    "datahubCore": "1.6.0",
+    "gmsUrl": "http://localhost:8080",
+    "capturedAt": "2026-07-18",
+    "method": "official stdio MCP list_tools() against local GMS; no credentials supplied",
+    "freshCatalog": {
+      "flags": {
+        "TOOLS_IS_MUTATION_ENABLED": false,
+        "SAVE_DOCUMENT_TOOL_ENABLED": true
+      },
+      "toolNames": [
+        "get_dataset_queries",
+        "get_entities",
+        "get_lineage",
+        "get_lineage_paths_between",
+        "list_schema_fields",
+        "search"
+      ],
+      "documentSearchAdvertised": false
+    },
+    "mutationCatalog": {
+      "flags": {
+        "TOOLS_IS_MUTATION_ENABLED": true,
+        "SAVE_DOCUMENT_TOOL_ENABLED": true
+      },
+      "requiredMutationToolsAdvertised": ["add_structured_properties", "save_document"]
+    },
+    "documentCatalog": {
+      "seedDocumentUrn": "urn:li:document:shared-479346c7-818f-4947-bcba-296735a12dc1",
+      "seedDocumentTitle": "LineageGuard MCP schema capture 2026-07-18",
+      "refreshAttempts": 1,
+      "documentSearchAdvertised": true
+    }
+  },
+  "coreReads": {
+    "search": {
+      "additionalProperties": false,
+      "properties": {
+        "query": {"default": "*", "type": "string"},
+        "filter": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null},
+        "num_results": {"default": 10, "type": "integer"},
+        "offset": {"default": 0, "type": "integer"},
+        "sort_by": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null},
+        "sort_order": {"anyOf": [{"enum": ["asc", "desc"], "type": "string"}, {"type": "null"}], "default": "desc"}
+      },
+      "type": "object"
+    },
+    "get_entities": {
+      "additionalProperties": false,
+      "properties": {"urns": {"anyOf": [{"items": {"type": "string"}, "type": "array"}, {"type": "string"}]}},
+      "required": ["urns"],
+      "type": "object"
+    },
+    "get_lineage": {
+      "additionalProperties": false,
+      "properties": {
+        "urn": {"type": "string"},
+        "upstream": {"default": true, "type": "boolean"},
+        "column": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null},
+        "query": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null},
+        "filter": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null},
+        "max_hops": {"default": 1, "type": "integer"},
+        "max_results": {"default": 30, "type": "integer"},
+        "offset": {"default": 0, "type": "integer"}
+      },
+      "required": ["urn"],
+      "type": "object"
+    },
+    "list_schema_fields": {
+      "additionalProperties": false,
+      "properties": {
+        "urn": {"type": "string"},
+        "keywords": {"anyOf": [{"items": {"type": "string"}, "type": "array"}, {"type": "null"}], "default": null},
+        "limit": {"default": 100, "type": "integer"},
+        "offset": {"default": 0, "type": "integer"}
+      },
+      "required": ["urn"],
+      "type": "object"
+    }
+  },
+  "mutationTools": {
+    "add_structured_properties": {
+      "additionalProperties": false,
+      "properties": {
+        "entity_urns": {"items": {"type": "string"}, "type": "array"},
+        "property_values": {"additionalProperties": {"items": {"anyOf": [{"type": "string"}, {"type": "number"}, {"type": "integer"}]}, "type": "array"}, "type": "object"}
+      },
+      "required": ["property_values", "entity_urns"],
+      "type": "object"
+    },
+    "save_document": {
+      "additionalProperties": false,
+      "properties": {
+        "document_type": {"enum": ["Insight", "Decision", "FAQ", "Analysis", "Summary", "Recommendation", "Note", "Context"], "type": "string"},
+        "title": {"type": "string"},
+        "content": {"type": "string"},
+        "urn": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null},
+        "topics": {"anyOf": [{"items": {"type": "string"}, "type": "array"}, {"type": "null"}], "default": null},
+        "related_assets": {"anyOf": [{"items": {"type": "string"}, "type": "array"}, {"type": "null"}], "default": null},
+        "related_documents": {"anyOf": [{"items": {"type": "string"}, "type": "array"}, {"type": "null"}], "default": null}
+      },
+      "required": ["document_type", "title", "content"],
+      "type": "object"
+    }
+  },
+  "documentSearchTools": {
+    "search_documents": {
+      "additionalProperties": false,
+      "properties": {
+        "query": {"default": "*", "type": "string"},
+        "filter": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null},
+        "num_results": {"default": 10, "type": "integer"},
+        "offset": {"default": 0, "type": "integer"},
+        "semantic_query": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null}
+      },
+      "type": "object"
+    }
+  }
+}

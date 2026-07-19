@@ -1,0 +1,6 @@
+{
+  "lineage": [
+    {"urn": "urn:li:dataset:(urn:li:dataPlatform:dbt,northstar.analytics.order_facts,PROD)", "name": "order_facts", "entityType": "dataset", "hop": 1, "matchedField": "order_total"},
+    {"urn": "urn:li:dataset:(urn:li:dataPlatform:dbt,northstar.analytics.order_facts,PROD)", "name": "not_order_facts", "entityType": "dataset", "hop": 2, "matchedField": "customer_id"}
+  ]
+}

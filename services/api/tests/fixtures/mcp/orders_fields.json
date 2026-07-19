@@ -1,0 +1,1 @@
+{"fields": [{"name": "order_total", "type": "numeric(12,2)", "sourceUrn": "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.commerce.orders,PROD)"}]}

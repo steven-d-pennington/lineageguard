@@ -1,0 +1,6 @@
+{
+  "entities": [
+    {"urn": "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.commerce.orders,PROD)", "name": "orders", "platform": "postgres", "database": "northstar", "qualifiedName": "northstar.commerce.orders"},
+    {"urn": "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.archive.orders,PROD)", "name": "orders", "platform": "postgres", "database": "northstar", "qualifiedName": "northstar.archive.orders"}
+  ]
+}

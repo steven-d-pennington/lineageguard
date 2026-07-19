@@ -1,0 +1,1 @@
+{"fields": [{"name": "customer_id", "type": "uuid", "sourceUrn": "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.commerce.orders,PROD)"}]}

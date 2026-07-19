@@ -1,0 +1,8 @@
+{
+  "entities": [
+    {"urn": "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.commerce.orders,PROD)", "name": "northstar.commerce.orders", "entityType": "dataset"},
+    {"urn": "urn:li:dataset:(urn:li:dataPlatform:dbt,northstar.analytics.order_facts,PROD)", "name": "order_facts", "entityType": "dataset"},
+    {"urn": "urn:li:dashboard:(looker,northstar.executive_revenue)", "name": "Executive Revenue Dashboard", "entityType": "dashboard"},
+    {"urn": "urn:li:mlModel:(mlflow,northstar.churn_predictor)", "name": "Churn Predictor", "entityType": "mlModel"}
+  ]
+}

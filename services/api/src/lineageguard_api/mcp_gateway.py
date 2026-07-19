@@ -1,0 +1,399 @@
+"""Adapter from DataHub MCP tool payloads to the stable gateway contract.
+
+The small decoding helpers deliberately keep MCP response-shape knowledge out of
+the domain and orchestration layers.  Recorded fixtures cover the v0.6.0 shapes
+used by LineageGuard; alternate key spellings here only make the boundary robust
+to structured-content wrapping, never synthesize missing evidence.
+"""
+
+from collections.abc import Mapping
+from typing import Any
+
+from lineageguard_api.domain import (
+    AssetCandidate,
+    AssetRef,
+    ChangeKind,
+    EvidenceBundle,
+    FieldTypeEvidence,
+    MigrationChange,
+    TableRef,
+)
+from lineageguard_api.errors import IntegrationUnavailableError
+from lineageguard_api.gateway_canonicalizer import (
+    canonicalize_affected_assets,
+    sort_asset_candidates,
+)
+
+
+class McpDataHubGateway:
+    """Read DataHub context exclusively through an already-discovered MCP client."""
+
+    def __init__(self, tools: Any) -> None:
+        self.tools = tools
+
+    async def search_assets(self, table: TableRef) -> list[AssetCandidate]:
+        payload = await self._call(
+            "search",
+            {
+                "query": f"/q {table.name}",
+                "filter": "platform = postgres AND entity_type = dataset",
+            },
+        )
+        candidates = [
+            candidate
+            for item in _search_items(payload)
+            if (candidate := _candidate_from_search_result(item)) is not None
+            and _candidate_matches_table(candidate, table)
+        ]
+        exact_match = (
+            table.database is not None and table.schema_name is not None and len(candidates) == 1
+        )
+        return sort_asset_candidates(
+            [candidate.model_copy(update={"exact_match": exact_match}) for candidate in candidates]
+        )
+
+    async def collect_evidence(self, urn: str, change: MigrationChange) -> EvidenceBundle:
+        lineage = await self._call(
+            "get_lineage", {"urn": urn, "upstream": False, "max_hops": 3}
+        )
+        raw_descendants = _lineage_items(lineage)
+        entity_urns = sorted({_required_text(item, "urn", "lineage entity") for item in raw_descendants})
+        entities = await self._call("get_entities", {"urns": [urn, *entity_urns]})
+        details = _entities_by_urn(entities)
+        target = _require_entity(details, urn)
+
+        history: Mapping[str, object] = {"documents": []}
+        if self.tools.has_tool("search_documents"):
+            history = await self._call("search_documents", {"query": f"LineageGuard {urn}"})
+
+        if change.kind is ChangeKind.CHANGE_TYPE:
+            field_payload: Mapping[str, object] | None = await self._call(
+                "list_schema_fields", {"urn": urn, "keywords": [change.column]}
+            )
+        elif change.kind in {ChangeKind.RENAME_COLUMN, ChangeKind.DROP_COLUMN}:
+            field_payload = _optional_schema_field_payload(target)
+        else:
+            field_payload = None
+
+        assets = canonicalize_affected_assets(
+            _asset_ref_from_mcp(item, _require_entity(details, _required_text(item, "urn", "lineage entity")))
+            for item in raw_descendants
+        )
+        target_field_type = _target_field_type(field_payload, change, urn)
+        prior_assessment_urns = _related_document_urns(history, urn, target)
+        owned = sum(bool(asset.owner_names) for asset in assets)
+        quality = sum(bool(asset.quality_checks) for asset in assets)
+        field_lineage_available = any(
+            asset.matched_field is not None
+            and asset.matched_field.casefold() == change.column.casefold()
+            for asset in assets
+        )
+        target_name = _entity_name(target)
+        return EvidenceBundle(
+            target_urn=urn,
+            target_name=target_name,
+            target_field_type=target_field_type,
+            affected_assets=assets,
+            downstream_count=len(assets),
+            dashboard_count=sum(asset.entity_type == "dashboard" for asset in assets),
+            ml_asset_count=sum(asset.entity_type == "mlModel" for asset in assets),
+            critical_count=sum(asset.critical for asset in assets),
+            owner_coverage=owned / len(assets) if assets else 0.0,
+            quality_coverage=quality / len(assets) if assets else 0.0,
+            field_lineage_available=field_lineage_available,
+            prior_warning_count=len(prior_assessment_urns),
+            prior_assessment_urns=prior_assessment_urns,
+            unknowns=_unknowns(
+                target_name=target_name,
+                column=change.column,
+                assets=assets,
+                field_lineage_available=field_lineage_available,
+            ),
+        )
+
+    async def _call(self, name: str, arguments: dict[str, object]) -> Mapping[str, object]:
+        try:
+            payload = await self.tools.call(name, arguments)
+        except IntegrationUnavailableError:
+            raise
+        except Exception as exc:
+            raise IntegrationUnavailableError(f"DataHub MCP {name} read failed: {exc}") from exc
+        if not isinstance(payload, Mapping):
+            raise IntegrationUnavailableError(f"DataHub MCP {name} returned a non-object payload.")
+        return payload
+
+
+def _search_items(payload: Mapping[str, object]) -> list[Mapping[str, object]]:
+    return _search_result_entities(payload.get("searchResults")) or _object_list(
+        payload, "entities", "results"
+    )
+
+
+def _lineage_items(payload: Mapping[str, object]) -> list[Mapping[str, object]]:
+    downstreams = payload.get("downstreams")
+    if isinstance(downstreams, Mapping):
+        items: list[Mapping[str, object]] = []
+        for result in _object_list(downstreams, "searchResults"):
+            entity = result.get("entity")
+            if not isinstance(entity, Mapping):
+                continue
+            item = dict(entity)
+            if "degree" in result:
+                item["hop"] = result["degree"]
+            for key in ("ownerNames", "owner_names", "qualityChecks", "quality_checks", "critical"):
+                if key in result:
+                    item[key] = result[key]
+            items.append(item)
+        return items
+    return _object_list(payload, "lineage", "entities", "results")
+
+
+def _object_list(payload: Mapping[str, object], *keys: str) -> list[Mapping[str, object]]:
+    for key in keys:
+        value = payload.get(key)
+        if isinstance(value, list):
+            return [item for item in value if isinstance(item, Mapping)]
+        if isinstance(value, Mapping):
+            return [item for item in value.values() if isinstance(item, Mapping)]
+    return []
+
+
+def _search_result_entities(value: object) -> list[Mapping[str, object]]:
+    if not isinstance(value, list):
+        return []
+    return [
+        entity
+        for result in value
+        if isinstance(result, Mapping)
+        if isinstance(entity := result.get("entity"), Mapping)
+    ]
+
+
+def _candidate_from_search_result(item: Mapping[str, object]) -> AssetCandidate | None:
+    urn = _text(item, "urn")
+    properties = item.get("properties")
+    name = _text(item, "name") or (_text(properties, "name") if isinstance(properties, Mapping) else None)
+    platform = _text(item, "platform") or _platform_from_urn(urn)
+    qualified_name = _text(item, "qualifiedName", "qualified_name")
+    database = _text(item, "database")
+    if qualified_name is None and database is not None:
+        schema = _text(item, "schema", "schemaName")
+        if schema and name:
+            qualified_name = f"{database}.{schema}.{name}"
+    if qualified_name is not None:
+        qualified_parts = qualified_name.split(".")
+        database = database or (qualified_parts[0] if len(qualified_parts) >= 3 else None)
+        name = name or qualified_parts[-1]
+    if not all((urn, name, platform, database, qualified_name)):
+        return None
+    return AssetCandidate(
+        urn=urn,
+        name=name,
+        platform=platform,
+        database=database,
+        qualified_name=qualified_name,
+        exact_match=False,
+    )
+
+
+def _candidate_matches_table(candidate: AssetCandidate, table: TableRef) -> bool:
+    parts = candidate.qualified_name.split(".")
+    schema = parts[-2] if len(parts) >= 3 else None
+    return (
+        candidate.name.casefold() == table.name.casefold()
+        and (table.database is None or candidate.database.casefold() == table.database.casefold())
+        and (table.schema_name is None or schema is not None and schema.casefold() == table.schema_name.casefold())
+    )
+
+
+def _entities_by_urn(payload: Mapping[str, object]) -> dict[str, Mapping[str, object]]:
+    entities: dict[str, Mapping[str, object]] = {}
+    for entity in _object_list(payload, "entities", "results", "result", "data"):
+        urn = _text(entity, "urn")
+        if urn:
+            entities[urn] = entity
+    return entities
+
+
+def _require_entity(
+    entities: Mapping[str, Mapping[str, object]], urn: str
+) -> Mapping[str, object]:
+    entity = entities.get(urn)
+    if entity is None:
+        raise IntegrationUnavailableError(f"DataHub MCP get_entities omitted required entity {urn}.")
+    return entity
+
+
+def _asset_ref_from_mcp(raw: Mapping[str, object], entity: Mapping[str, object]) -> AssetRef:
+    urn = _required_text(raw, "urn", "lineage entity")
+    name = _text(raw, "name") or _entity_name(entity)
+    entity_type = _normalize_entity_type(_text(raw, "entityType", "entity_type") or _text(entity, "entityType", "entity_type") or _entity_type_from_urn(urn))
+    hop = _integer(raw.get("hop", raw.get("hops", 0)), "lineage hop")
+    return AssetRef(
+        urn=urn,
+        name=name,
+        entity_type=entity_type,
+        hop=hop,
+        owner_names=_text_list(raw, "ownerNames", "owner_names")
+        or _text_list(entity, "ownerNames", "owner_names"),
+        quality_checks=_text_list(raw, "qualityChecks", "quality_checks")
+        or _text_list(entity, "qualityChecks", "quality_checks"),
+        critical=_boolean(raw.get("critical", entity.get("critical", False))),
+        matched_field=_text(raw, "matchedField", "matched_field"),
+    )
+
+
+def _normalize_entity_type(entity_type: str) -> str:
+    normalized = entity_type.casefold()
+    if normalized in {"dataset", "dashboard"}:
+        return normalized
+    if normalized in {"mlmodel", "ml_model"}:
+        return "mlModel"
+    return entity_type
+
+
+def _target_field_type(
+    payload: Mapping[str, object] | None, change: MigrationChange, urn: str
+) -> FieldTypeEvidence | None:
+    if change.kind is ChangeKind.ADD_COLUMN or payload is None:
+        return None
+    fields = _object_list(payload, "fields", "schemaFields", "results")
+    if not fields:
+        return None
+    requested = [
+        field
+        for field in fields
+        if (_text(field, "name", "fieldName", "fieldPath") or "").casefold()
+        == change.column.casefold()
+    ]
+    if not requested:
+        raise IntegrationUnavailableError("DataHub MCP target field type contradicted the requested field.")
+    field = requested[0]
+    field_name = _text(field, "name", "fieldName", "fieldPath")
+    data_type = _text(field, "type", "dataType", "data_type", "nativeDataType")
+    supplied_source = _text(field, "sourceUrn", "source_urn")
+    if field_name is None or data_type is None or (supplied_source is not None and supplied_source != urn):
+        raise IntegrationUnavailableError("DataHub MCP target field type evidence is contradictory.")
+    return FieldTypeEvidence(field_name=field_name, data_type=data_type, source_urn=urn)
+
+
+def _optional_schema_field_payload(entity: Mapping[str, object]) -> Mapping[str, object] | None:
+    fields = _object_list(entity, "fields", "schemaFields")
+    return {"fields": fields} if fields else None
+
+
+def _related_document_urns(
+    payload: Mapping[str, object], target_urn: str, target: Mapping[str, object]
+) -> list[str]:
+    related_urns: set[str] = set()
+    target_related_documents = target.get("relatedDocuments")
+    related_to_target = {
+        urn
+        for document in (
+            _object_list(target_related_documents, "documents")
+            if isinstance(target_related_documents, Mapping)
+            else []
+        )
+        if (urn := _text(document, "urn", "documentUrn", "document_urn")) is not None
+    }
+    documents = _search_result_entities(payload.get("searchResults")) or _object_list(
+        payload, "documents", "results", "entities"
+    )
+    for document in documents:
+        related = _text_list(
+            document,
+            "assetUrns",
+            "asset_urns",
+            "relatedUrns",
+            "related_urns",
+            "relatedAssets",
+            "related_assets",
+        )
+        urn = _text(document, "urn", "documentUrn", "document_urn")
+        if target_urn not in related and (urn is None or urn not in related_to_target):
+            continue
+        if urn is None:
+            raise IntegrationUnavailableError("Related prior assessment evidence is missing a document URN.")
+        related_urns.add(urn)
+    return sorted(related_urns)
+
+
+def _unknowns(
+    *, target_name: str, column: str, assets: list[AssetRef], field_lineage_available: bool
+) -> list[str]:
+    asset_count = len(assets)
+    owned = sum(bool(asset.owner_names) for asset in assets)
+    quality = sum(bool(asset.quality_checks) for asset in assets)
+    unknowns: list[str] = []
+    if asset_count == 0:
+        unknowns.append("No downstream lineage was returned.")
+    if not field_lineage_available:
+        unknowns.append(f"Field-level lineage is unavailable for {target_name}.{column}.")
+    if asset_count == 0:
+        return unknowns + [
+            "Ownership metadata coverage is unavailable because no downstream assets were returned.",
+            "Quality metadata coverage is unavailable because no downstream assets were returned.",
+        ]
+    if owned != asset_count:
+        unknowns.append(
+            f"Ownership metadata is incomplete for {asset_count - owned} of {asset_count} affected assets."
+        )
+    if quality != asset_count:
+        unknowns.append(
+            f"Quality metadata is incomplete for {asset_count - quality} of {asset_count} affected assets."
+        )
+    return unknowns
+
+
+def _text(item: Mapping[str, object], *keys: str) -> str | None:
+    for key in keys:
+        value = item.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _required_text(item: Mapping[str, object], key: str, label: str) -> str:
+    value = _text(item, key)
+    if value is None:
+        raise IntegrationUnavailableError(f"DataHub MCP {label} is missing {key}.")
+    return value
+
+
+def _text_list(item: Mapping[str, object], *keys: str) -> list[str]:
+    for key in keys:
+        values = item.get(key)
+        if isinstance(values, list):
+            return sorted({value.strip() for value in values if isinstance(value, str) and value.strip()})
+    return []
+
+
+def _integer(value: object, label: str) -> int:
+    if isinstance(value, int) and value >= 0:
+        return value
+    raise IntegrationUnavailableError(f"DataHub MCP {label} is invalid.")
+
+
+def _boolean(value: object) -> bool:
+    return value if isinstance(value, bool) else False
+
+
+def _entity_name(entity: Mapping[str, object]) -> str:
+    name = _text(entity, "name", "qualifiedName", "qualified_name")
+    if name is None:
+        raise IntegrationUnavailableError("DataHub MCP entity is missing a stable name.")
+    return name
+
+
+def _entity_type_from_urn(urn: str) -> str:
+    parts = urn.split(":")
+    return parts[2] if len(parts) > 2 else "dataset"
+
+
+def _platform_from_urn(urn: str | None) -> str | None:
+    if urn is None:
+        return None
+    marker = "dataPlatform:"
+    if marker not in urn:
+        return None
+    return urn.split(marker, 1)[1].split(",", 1)[0].rstrip(")") or None

@@ -1,0 +1,263 @@
+import json
+from pathlib import Path
+
+import pytest
+
+from lineageguard_api.domain import (
+    ChangeKind,
+    FieldTypeEvidence,
+    MigrationChange,
+    TableRef,
+    TypeChangeClassification,
+)
+from lineageguard_api.errors import IntegrationUnavailableError
+from lineageguard_api.mcp_gateway import McpDataHubGateway
+from lineageguard_api.scoring import score
+
+
+FIXTURES = Path(__file__).parent / "fixtures" / "mcp"
+TARGET_URN = "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.commerce.orders,PROD)"
+
+
+class RecordingTools:
+    def __init__(self, responses: dict[str, dict], available_tools: set[str] | None = None) -> None:
+        self.responses = responses
+        self.available_tools = available_tools or set(responses)
+        self.calls: list[tuple[str, dict]] = []
+
+    def has_tool(self, name: str) -> bool:
+        return name in self.available_tools
+
+    async def call(self, name: str, arguments: dict) -> dict:
+        self.calls.append((name, arguments))
+        return self.responses[name]
+
+
+def payload(name: str) -> dict:
+    return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+
+
+def change_type_orders() -> MigrationChange:
+    return MigrationChange(
+        kind=ChangeKind.CHANGE_TYPE,
+        table=TableRef(database="northstar", schema="commerce", name="orders"),
+        column="order_total",
+        new_type="numeric(8,2)",
+        source_sql="ALTER TABLE commerce.orders ALTER COLUMN order_total TYPE numeric(8,2)",
+    )
+
+
+def recorded_payloads(*, lineage: str, fields: str = "orders_fields.json") -> dict[str, dict]:
+    return {
+        "search": payload("search_orders.json"),
+        "get_lineage": payload(lineage),
+        "get_entities": payload("orders_entity.json"),
+        "list_schema_fields": payload(fields),
+        "search_documents": payload("orders_history.json"),
+    }
+
+
+@pytest.mark.asyncio
+async def test_search_preserves_database_exactness_and_deterministic_order() -> None:
+    gateway = McpDataHubGateway(RecordingTools({"search": payload("search_orders.json")}))
+
+    ambiguous = await gateway.search_assets(TableRef(name="orders"))
+    exact = await gateway.search_assets(
+        TableRef(database="northstar", schema="commerce", name="orders")
+    )
+
+    assert [candidate.qualified_name for candidate in ambiguous] == [
+        "northstar.archive.orders",
+        "northstar.commerce.orders",
+    ]
+    assert all(candidate.exact_match is False for candidate in ambiguous)
+    assert len(exact) == 1
+    assert exact[0].urn == TARGET_URN
+    assert exact[0].database == "northstar"
+    assert exact[0].qualified_name == "northstar.commerce.orders"
+    assert exact[0].exact_match is True
+    assert gateway.tools.calls == [
+        (
+            "search",
+            {"query": "/q orders", "filter": "platform = postgres AND entity_type = dataset"},
+        ),
+        (
+            "search",
+            {"query": "/q orders", "filter": "platform = postgres AND entity_type = dataset"},
+        ),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_collect_evidence_canonicalizes_and_preserves_phase_one_provenance() -> None:
+    change = change_type_orders()
+    gateway = McpDataHubGateway(
+        RecordingTools(recorded_payloads(lineage="orders_lineage_duplicate.json"))
+    )
+    permuted_gateway = McpDataHubGateway(
+        RecordingTools(recorded_payloads(lineage="orders_lineage.json"))
+    )
+
+    evidence = await gateway.collect_evidence(TARGET_URN, change)
+    permuted = await permuted_gateway.collect_evidence(TARGET_URN, change)
+
+    assert [asset.urn for asset in evidence.affected_assets] == sorted(
+        {asset.urn for asset in evidence.affected_assets}
+    )
+    assert evidence.affected_assets == permuted.affected_assets
+    assert evidence.downstream_count == permuted.downstream_count == 3
+    order_facts = next(asset for asset in evidence.affected_assets if asset.name == "order_facts")
+    assert order_facts.hop == 1
+    assert order_facts.critical is True
+    assert order_facts.owner_names == ["Analytics Engineering", "Data Platform"]
+    assert order_facts.quality_checks == ["not_null_order_total", "volume_check"]
+    assert order_facts.matched_field == "order_total"
+    assert evidence.dashboard_count == sum(
+        asset.entity_type == "dashboard" for asset in evidence.affected_assets
+    )
+    assert evidence.ml_asset_count == sum(
+        asset.entity_type == "mlModel" for asset in evidence.affected_assets
+    )
+    assert evidence.critical_count == sum(asset.critical for asset in evidence.affected_assets)
+    assert evidence.owner_coverage == pytest.approx(
+        sum(bool(asset.owner_names) for asset in evidence.affected_assets) / evidence.downstream_count
+    )
+    assert evidence.quality_coverage == pytest.approx(
+        sum(bool(asset.quality_checks) for asset in evidence.affected_assets)
+        / evidence.downstream_count
+    )
+    assert evidence.target_field_type == FieldTypeEvidence(
+        field_name="order_total", data_type="numeric(12,2)", source_urn=TARGET_URN
+    )
+    assert evidence.prior_warning_count == len(evidence.prior_assessment_urns)
+    assert evidence.prior_assessment_urns == ["urn:li:document:lineageguard-assessment-1"]
+    assert ("get_lineage", {"urn": TARGET_URN, "upstream": False, "max_hops": 3}) in gateway.tools.calls
+    assert ("get_entities", {"urns": [TARGET_URN, *sorted(asset.urn for asset in evidence.affected_assets)]}) in gateway.tools.calls
+    assert ("search_documents", {"query": f"LineageGuard {TARGET_URN}"}) in gateway.tools.calls
+
+
+@pytest.mark.asyncio
+async def test_add_column_does_not_require_a_pre_migration_target_field() -> None:
+    change = MigrationChange(
+        kind=ChangeKind.ADD_COLUMN,
+        table=TableRef(database="northstar", schema="commerce", name="orders"),
+        column="delivery_note",
+        new_type="text",
+        nullable=True,
+        source_sql="ALTER TABLE commerce.orders ADD COLUMN delivery_note text",
+    )
+    tools = RecordingTools(
+        recorded_payloads(
+            lineage="orders_lineage.json", fields="orders_fields_add_column_missing.json"
+        )
+    )
+
+    evidence = await McpDataHubGateway(tools).collect_evidence(TARGET_URN, change)
+
+    assert evidence.target_field_type is None
+    assert "list_schema_fields" not in [name for name, _arguments in tools.calls]
+
+
+@pytest.mark.asyncio
+async def test_change_type_without_requested_field_evidence_is_unknown_not_unavailable() -> None:
+    change = change_type_orders()
+    tools = RecordingTools(
+        recorded_payloads(
+            lineage="orders_lineage.json", fields="orders_fields_missing_type.json"
+        )
+    )
+
+    evidence = await McpDataHubGateway(tools).collect_evidence(TARGET_URN, change)
+
+    assert evidence.target_field_type is None
+    assert score(change, evidence).type_change_classification is TypeChangeClassification.UNKNOWN
+    assert ("list_schema_fields", {"urn": TARGET_URN, "keywords": ["order_total"]}) in tools.calls
+
+
+@pytest.mark.asyncio
+async def test_collect_evidence_rejects_conflicting_duplicate_lineage() -> None:
+    gateway = McpDataHubGateway(
+        RecordingTools(recorded_payloads(lineage="orders_lineage_conflict.json"))
+    )
+
+    with pytest.raises(IntegrationUnavailableError, match="Conflicting"):
+        await gateway.collect_evidence(TARGET_URN, change_type_orders())
+
+
+@pytest.mark.asyncio
+async def test_collect_evidence_rejects_contradictory_type_field_payload() -> None:
+    gateway = McpDataHubGateway(
+        RecordingTools(
+            recorded_payloads(
+                lineage="orders_lineage.json", fields="orders_fields_wrong_field.json"
+            )
+        )
+    )
+
+    with pytest.raises(IntegrationUnavailableError, match="target field type"):
+        await gateway.collect_evidence(TARGET_URN, change_type_orders())
+
+
+@pytest.mark.asyncio
+async def test_history_is_empty_when_document_search_is_not_discovered() -> None:
+    tools = RecordingTools(
+        recorded_payloads(lineage="orders_lineage.json"),
+        available_tools={"search", "get_lineage", "get_entities", "list_schema_fields"},
+    )
+
+    evidence = await McpDataHubGateway(tools).collect_evidence(TARGET_URN, change_type_orders())
+
+    assert evidence.prior_assessment_urns == []
+    assert "search_documents" not in [name for name, _arguments in tools.calls]
+
+
+@pytest.mark.asyncio
+async def test_decodes_recorded_v060_structured_response_wrappers() -> None:
+    search_items = payload("search_orders.json")["entities"]
+    lineage_items = payload("orders_lineage.json")["lineage"]
+    entity_items = json.loads(json.dumps(payload("orders_entity.json")["entities"]))
+    entity_items[0]["relatedDocuments"] = {
+        "documents": [{"urn": "urn:li:document:lineageguard-assessment-1"}]
+    }
+    tools = RecordingTools(
+        {
+            "search": {"searchResults": [{"entity": item} for item in search_items]},
+            "get_lineage": {
+                "downstreams": {
+                    "searchResults": [
+                        {"entity": item, "degree": item["hop"]} for item in lineage_items
+                    ]
+                }
+            },
+            "get_entities": {"result": entity_items},
+            "list_schema_fields": {
+                "fields": [
+                    {
+                        "fieldPath": "order_total",
+                        "nativeDataType": "numeric(12,2)",
+                    }
+                ]
+            },
+            "search_documents": {
+                "searchResults": [
+                    {
+                        "entity": {
+                            "urn": "urn:li:document:lineageguard-assessment-1",
+                        }
+                    }
+                ]
+            },
+        }
+    )
+
+    candidates = await McpDataHubGateway(tools).search_assets(
+        TableRef(database="northstar", schema="commerce", name="orders")
+    )
+    evidence = await McpDataHubGateway(tools).collect_evidence(TARGET_URN, change_type_orders())
+
+    assert [candidate.urn for candidate in candidates] == [TARGET_URN]
+    assert evidence.downstream_count == 3
+    assert evidence.target_field_type == FieldTypeEvidence(
+        field_name="order_total", data_type="numeric(12,2)", source_urn=TARGET_URN
+    )
+    assert evidence.prior_assessment_urns == ["urn:li:document:lineageguard-assessment-1"]

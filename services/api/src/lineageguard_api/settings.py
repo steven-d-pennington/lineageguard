@@ -10,6 +10,10 @@ SERVICE_ROOT = Path(__file__).resolve().parents[2]
 class Settings(BaseSettings):
     gateway_mode: str = "fixture"
     fixture_path: Path = SERVICE_ROOT / "tests/fixtures/northstar_context.json"
+    datahub_gms_url: str = "http://localhost:8080"
+    datahub_gms_token: str | None = None
+    datahub_mcp_command: str = "uvx"
+    datahub_mcp_package: str = "mcp-server-datahub@0.6.0"
 
     model_config = SettingsConfigDict(
         env_prefix="LINEAGEGUARD_", env_file=SERVICE_ROOT / ".env", extra="ignore"
