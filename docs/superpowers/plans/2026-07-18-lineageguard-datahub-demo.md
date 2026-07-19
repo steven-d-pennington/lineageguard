@@ -1006,22 +1006,27 @@ git commit -m "feat: seed Northstar metadata graph"
 
 ```python
 # services/api/tests/test_publication.py
+from datetime import date
+
 import pytest
 
 from lineageguard_api.publication import build_mutation_plan, execute_mutation_plan
 
 
 def test_preview_contains_document_and_risk_property(hero_assessment) -> None:
-    plan = build_mutation_plan(hero_assessment)
+    plan = build_mutation_plan(hero_assessment, date(2026, 7, 18))
 
     assert [item.tool for item in plan.items] == ["save_document", "add_structured_properties"]
     assert "customer_id" in plan.items[0].arguments["content"]
+    assert plan.items[0].arguments["document_type"] == "Analysis"
+    assert plan.items[0].arguments["related_assets"] == [hero_assessment.target_urn]
     assert plan.items[1].arguments["entity_urns"] == [hero_assessment.target_urn]
+    assert plan.items[1].arguments["property_values"]["urn:li:structuredProperty:lineageguard.latestRisk"] == [hero_assessment.score.risk_label]
 
 
 @pytest.mark.asyncio
 async def test_partial_publish_reports_each_mutation(hero_assessment, failing_second_tool) -> None:
-    result = await execute_mutation_plan(build_mutation_plan(hero_assessment), failing_second_tool)
+    result = await execute_mutation_plan(build_mutation_plan(hero_assessment, date(2026, 7, 18)), failing_second_tool)
 
     assert result.status == "partial"
     assert result.results[0].success is True
@@ -1047,22 +1052,22 @@ def test_stale_preview_is_rejected_after_narrative_edits(client, hero_assessment
 
 - [ ] **Step 2: Add publication contracts, immutable preview revision, and Markdown rendering**
 
-Add `MutationItem(tool, arguments, description)`, `MutationPlan`, `PublicationPreview(digest, plan, reviewed_assessment)`, `MutationResult`, and `PublishResult` to `domain.py`. Preview accepts only editable narrative fields, applies them to a copy, renders the exact plan, canonicalizes the reviewed assessment plus plan, and returns a SHA-256 digest. `build_mutation_plan()` must produce exactly two mutations in order: save the Markdown document, then add `lineageguard.latestRisk`, `lineageguard.assessmentDate`, and `lineageguard.assessmentId` properties to the target URN.
+Add `MutationItem(tool, arguments, description)`, `MutationPlan`, `PublicationPreview(digest, plan, reviewed_assessment)`, `MutationResult`, and `PublishResult` to `domain.py`. Preview accepts only the explicit narrative allowlist (`summary`, `rollout_steps`, `validation_steps`, `rollback_conditions`, `recommended_reviewers`, and `unknowns`) with extra fields forbidden, applies them to a deep copy, renders the exact plan, canonicalizes the reviewed assessment plus plan with sorted compact JSON, and returns a SHA-256 digest. Capture the publication date once while building the preview. Store deeply copied immutable snapshots; do not rely on shallow Pydantic freezing around nested lists or dictionaries. `build_mutation_plan()` must produce exactly two mutations in order: save the Markdown document, then add `lineageguard.latestRisk`, `lineageguard.assessmentDate`, and `lineageguard.assessmentId` properties to the target URN.
 
 - [ ] **Step 3: Implement sequential execution without false success**
 
 ```python
 # services/api/src/lineageguard_api/publication.py
-from datetime import UTC, datetime
+from datetime import date
 
 from lineageguard_api.domain import Assessment, MutationItem, MutationPlan, MutationResult, PublishResult
 
 
-def build_mutation_plan(assessment: Assessment) -> MutationPlan:
+def build_mutation_plan(assessment: Assessment, publication_date: date) -> MutationPlan:
     content = "\n".join([f"# LineageGuard Assessment {assessment.id}", "", f"**Target:** `{assessment.target_urn}`", f"**Risk:** {assessment.score.risk_label.title()} ({assessment.score.risk_score}/100)", f"**Confidence:** {assessment.score.confidence_label.title()} ({assessment.score.confidence_score}/100)", "", assessment.summary, "", "## Rollout plan", *[f"- {step}" for step in assessment.rollout_steps], "", "## Affected assets", *[f"- `{asset.urn}`" for asset in assessment.evidence.affected_assets]])
     return MutationPlan(items=[
-        MutationItem(tool="save_document", description="Save the approved assessment", arguments={"title": f"LineageGuard: {assessment.change.table.name} {assessment.change.kind.value}", "content": content}),
-        MutationItem(tool="add_structured_properties", description="Update latest assessed risk", arguments={"entity_urns": [assessment.target_urn], "properties": {"lineageguard.latestRisk": assessment.score.risk_label, "lineageguard.assessmentDate": datetime.now(UTC).date().isoformat(), "lineageguard.assessmentId": assessment.id}}),
+        MutationItem(tool="save_document", description="Save the approved assessment", arguments={"document_type": "Analysis", "title": f"LineageGuard: {assessment.change.table.name} {assessment.change.kind.value}", "content": content, "related_assets": [assessment.target_urn]}),
+        MutationItem(tool="add_structured_properties", description="Update latest assessed risk", arguments={"entity_urns": [assessment.target_urn], "property_values": {"urn:li:structuredProperty:lineageguard.latestRisk": [assessment.score.risk_label], "urn:li:structuredProperty:lineageguard.assessmentDate": [publication_date.isoformat()], "urn:li:structuredProperty:lineageguard.assessmentId": [assessment.id]}}),
     ])
 
 
@@ -1071,14 +1076,23 @@ async def execute_mutation_plan(plan: MutationPlan, tools) -> PublishResult:
     for item in plan.items:
         try:
             payload = await tools.call(item.tool, item.arguments)
-            results.append(MutationResult(tool=item.tool, success=True, response=payload))
+            if payload.get("success") is False:
+                results.append(MutationResult(tool=item.tool, success=False, error=str(payload)))
+                if item.tool == "save_document":
+                    results.append(MutationResult(tool="add_structured_properties", success=False, skipped=True, error="Skipped because document publication failed."))
+                    break
+            else:
+                results.append(MutationResult(tool=item.tool, success=True, response=payload))
         except Exception as exc:
             results.append(MutationResult(tool=item.tool, success=False, error=str(exc)))
+            if item.tool == "save_document":
+                results.append(MutationResult(tool="add_structured_properties", success=False, skipped=True, error="Skipped because document publication failed."))
+                break
     succeeded = sum(item.success for item in results)
     return PublishResult(status="complete" if succeeded == len(results) else "failed" if succeeded == 0 else "partial", results=results, simulation=bool(getattr(tools, "simulation", False)))
 ```
 
-`PublishResult.simulation` defaults to `False`. `FixturePublicationTools.simulation` is `True`; the MCP tool client exposes no simulation flag. The simulator's `save_document` and `add_structured_properties` methods store only local test state and return payloads explicitly labeled `simulation: true`.
+An exception or explicit `{success: false}` from `save_document` stops execution and records the property mutation as skipped; no risk property may be written without the durable assessment document. A successful document followed by a failed property write is `partial`. `PublishResult.simulation` defaults to `False`. `FixturePublicationTools.simulation` is `True`; the MCP tool client exposes no simulation flag. The simulator's `save_document` and `add_structured_properties` methods store only local test state and return payloads explicitly labeled `simulation: true`.
 
 - [ ] **Step 4: Add preview, confirmed publish, fixture simulation, and history routes**
 
@@ -1105,13 +1119,13 @@ class InMemoryAssessmentRepository:
             raise AssessmentNotFoundError(assessment_id) from exc
 ```
 
-The orchestrator saves each completed assessment. `POST .../publication-preview` loads it without mutation, accepts only editable narrative fields, and records the resulting frozen `PublicationPreview` as the latest revision for that assessment. `POST .../publish` accepts `{preview_digest, confirmed}` only: reject `confirmed is not True` server-side with `422 explicit_confirmation_required`; reject a digest other than the latest stored preview with `409 stale_publication_preview`; execute the stored frozen plan, never a client-supplied narrative. Any narrative edit requires a new preview and digest. Continue rejecting changes to ID, target URN, normalized change, deterministic score, or evidence bundle.
+The orchestrator saves each completed assessment. `POST .../publication-preview` loads it without mutation, accepts only the editable narrative allowlist with `extra="forbid"`, and records a deep-copied immutable `PublicationPreview` as the latest revision for that assessment. `POST .../publish` accepts `{preview_digest, confirmed}` only, with `confirmed` a strict boolean: check confirmation first and reject `confirmed is not True` server-side with `422 explicit_confirmation_required`; reject a missing or mismatched latest preview with `409 stale_publication_preview`; execute the stored frozen plan, never a client-supplied narrative or rebuilt plan. Any narrative edit requires a new preview and digest. Continue rejecting changes to ID, target URN, normalized change, deterministic score, claims/evidence bundle, or any unknown request field.
 
-For `gateway_mode=fixture`, wire a `FixturePublicationTools` simulator with an in-memory document/property store. It may return mutation results marked `simulation: true` and support fixture history, but it must never claim a DataHub write, synthesize live evidence, or be selected in MCP mode. Add a fixture-mode route test proving the complete preview/confirmed-publish path works without DataHub and returns the explicit simulation marker. In MCP mode, history calls live `search_documents` only when discovery advertises it; before any DataHub Document is seeded, its absence yields empty live history rather than a failed fresh-catalog discovery. After a document exists, it returns unique, sorted stable document URNs with titles and modified dates. The gateway's assessment-history normalization filters to documents related to the target and requires `prior_warning_count == len(prior_assessment_urns)`; it does not substitute fixture history after a live failure.
+For `gateway_mode=fixture`, wire a `FixturePublicationTools` simulator with an in-memory document/property store. It may return mutation results marked `simulation: true` and support fixture history, but it must never claim a DataHub write, synthesize live evidence, or be selected in MCP mode. Add a fixture-mode route test proving the complete preview/confirmed-publish path works without DataHub and returns the explicit simulation marker. In MCP mode, history is exposed through a gateway method rather than raw route-level MCP handling. It calls live `search_documents` only when discovery advertises it; before any DataHub Document is seeded, its absence yields empty live history rather than a failed fresh-catalog discovery. The live v0.6 response uses `searchResults[].entity`, and `modified_at` is sourced from `info.lastModified.time`. Normalize to unique URN-sorted records containing URN, title, and modified date, intersected with the target's related documents/related assets. The gateway's assessment-history normalization requires stable URNs and does not substitute fixture history after a live failure.
 
 - [ ] **Step 5: Verify real write-back and the isolated acceptance target**
 
-Run the hero assessment, call preview, confirm no document exists yet, and call confirmed publish. Immediately after the first confirmed `save_document` result, refresh the cached MCP discovery with bounded readiness retry before requiring document search; do not rely on the fresh-catalog discovery performed at construction:
+Run the hero assessment, call preview, confirm no document with this assessment-specific title or ID exists yet, and call confirmed publish. The local catalog may already contain unrelated or earlier target-related documents. Immediately after the first confirmed `save_document` result, refresh the cached MCP discovery with bounded readiness retry before requiring document search; do not rely on the fresh-catalog discovery performed at construction:
 
 ```python
 import asyncio
@@ -1126,11 +1140,11 @@ for attempt in range(5):
         raise AssertionError("search_documents was not advertised after document seed")
     await asyncio.sleep(1)
 
-history = await client.call("search_documents", {"query": f"LineageGuard {target_urn}"})
-assert history.get("documents")
+history = await client.call("search_documents", {"query": f"LineageGuard {target_qualified_name}"})
+assert history.get("searchResults")
 ```
 
-Fetch the target with `get_entities` and confirm `lineageguard.latestRisk`, `lineageguard.assessmentDate`, and `lineageguard.assessmentId` were written using the definitions loaded in Task 4. Also retain the separate controlled live acceptance write described in Task 6; it must not alter the hero target.
+Confirm `lineageguard.latestRisk`, `lineageguard.assessmentDate`, and `lineageguard.assessmentId` through a read-only GraphQL or DataHub CLI structured-property query using the definitions loaded in Task 4; Core 1.6 MCP `get_entities` does not expose dataset structured-property assignments reliably. Also retain the separate controlled live acceptance write described in Task 6; it must not alter the hero target.
 
 - [ ] **Step 6: Run tests and commit**
 
@@ -1241,8 +1255,8 @@ async def test_live_orders_graph_and_controlled_write(live_gateway: McpDataHubGa
     assert acceptance[0].database == "northstar"
     assert acceptance[0].exact_match is True
     artifact_id = __import__("uuid").uuid4().hex
-    document = await live_tools.call("save_document", {"title": f"LineageGuard MCP acceptance {artifact_id}", "content": f"Controlled live acceptance artifact {artifact_id}; safe to retain."})
-    properties = await live_tools.call("add_structured_properties", {"entity_urns": [acceptance[0].urn], "properties": {"lineageguard.latestRisk": "low", "lineageguard.assessmentDate": "2026-07-18", "lineageguard.assessmentId": f"acceptance-{artifact_id}"}})
+    document = await live_tools.call("save_document", {"document_type": "Analysis", "title": f"LineageGuard MCP acceptance {artifact_id}", "content": f"Controlled live acceptance artifact {artifact_id}; safe to retain.", "related_assets": [acceptance[0].urn]})
+    properties = await live_tools.call("add_structured_properties", {"entity_urns": [acceptance[0].urn], "property_values": {"urn:li:structuredProperty:lineageguard.latestRisk": ["low"], "urn:li:structuredProperty:lineageguard.assessmentDate": ["2026-07-18"], "urn:li:structuredProperty:lineageguard.assessmentId": [f"acceptance-{artifact_id}"]}})
 
     assert document
     assert properties
