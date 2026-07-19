@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,16 @@ def orders_rename() -> MigrationChange:
     )
 
 
+def orders_type_change(new_type: str) -> MigrationChange:
+    return MigrationChange(
+        kind=ChangeKind.CHANGE_TYPE,
+        table=TableRef(schema="commerce", name="orders"),
+        column="order_total",
+        new_type=new_type,
+        source_sql="ALTER TABLE commerce.orders ALTER COLUMN order_total TYPE numeric",
+    )
+
+
 def test_fixture_gateway_implements_datahub_gateway_contract() -> None:
     gateway = FixtureDataHubGateway(FIXTURE_PATH)
 
@@ -36,10 +47,73 @@ async def test_fixture_gateway_returns_exact_orders_match_and_business_impact() 
     evidence = await gateway.collect_evidence(candidates[0].urn, orders_rename())
 
     assert [candidate.urn for candidate in candidates] == [ORDERS_URN]
-    assert candidates[0].exact_match is True
+    assert candidates[0].database == "northstar"
+    assert candidates[0].exact_match is False
     assert evidence.dashboard_count == 2
     assert evidence.ml_asset_count == 1
     assert evidence.downstream_count == 7
+
+
+@pytest.mark.asyncio
+async def test_fixture_gateway_filters_database_qualified_matches_before_selection(
+    tmp_path: Path,
+) -> None:
+    fixture_path = tmp_path / "database-qualified-assets.json"
+    fixture_path.write_text(
+        json.dumps(
+            {
+                "assets": [
+                    {
+                        "urn": "urn:li:dataset:northstar-orders",
+                        "name": "orders",
+                        "platform": "postgres",
+                        "database": "northstar",
+                        "qualified_name": "northstar.commerce.orders",
+                        "schema": "commerce",
+                        "fields": [],
+                    },
+                    {
+                        "urn": "urn:li:dataset:warehouse-orders",
+                        "name": "orders",
+                        "platform": "postgres",
+                        "database": "warehouse",
+                        "qualified_name": "warehouse.commerce.orders",
+                        "schema": "commerce",
+                        "fields": [],
+                    },
+                ],
+                "lineage": {},
+                "prior_assessments": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    gateway = FixtureDataHubGateway(fixture_path)
+
+    candidates = await gateway.search_assets(
+        TableRef(database="northstar", schema="commerce", name="orders")
+    )
+
+    assert [(candidate.database, candidate.urn) for candidate in candidates] == [
+        ("northstar", "urn:li:dataset:northstar-orders")
+    ]
+    assert candidates[0].exact_match is True
+
+
+@pytest.mark.asyncio
+async def test_fixture_gateway_does_not_mark_multiple_database_qualified_matches_exact() -> None:
+    gateway = FixtureDataHubGateway(FIXTURE_PATH)
+    replica = dict(gateway.data["assets"][0])
+    replica["urn"] = "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.commerce.orders_replica,PROD)"
+    replica["platform"] = "postgres_replica"
+    gateway.data["assets"].append(replica)
+
+    candidates = await gateway.search_assets(
+        TableRef(database="northstar", schema="commerce", name="orders")
+    )
+
+    assert len(candidates) == 2
+    assert all(candidate.exact_match is False for candidate in candidates)
 
 
 @pytest.mark.asyncio
@@ -58,6 +132,37 @@ async def test_fixture_gateway_normalizes_coverage_history_and_field_lineage() -
     assert [asset.name for asset in evidence.affected_assets if asset.critical] == [
         "Executive Revenue Dashboard"
     ]
+
+
+@pytest.mark.asyncio
+async def test_fixture_gateway_preserves_per_asset_quality_provenance() -> None:
+    gateway = FixtureDataHubGateway(FIXTURE_PATH)
+
+    evidence = await gateway.collect_evidence(ORDERS_URN, orders_rename())
+
+    quality_assets = {
+        asset.name: asset.quality_checks
+        for asset in evidence.affected_assets
+        if asset.quality_checks
+    }
+    assert quality_assets == {
+        "Executive Revenue Dashboard": ["freshness_24h"],
+        "customer_orders": ["unique_order_id"],
+        "monthly_revenue": ["reconciliation"],
+        "order_facts": ["not_null_customer_id"],
+    }
+
+
+@pytest.mark.asyncio
+async def test_fixture_gateway_returns_target_field_type_with_target_asset_provenance() -> None:
+    gateway = FixtureDataHubGateway(FIXTURE_PATH)
+
+    evidence = await gateway.collect_evidence(ORDERS_URN, orders_type_change("numeric(8,2)"))
+
+    assert evidence.target_field_type is not None
+    assert evidence.target_field_type.field_name == "order_total"
+    assert evidence.target_field_type.data_type == "numeric(12,2)"
+    assert evidence.target_field_type.source_urn == ORDERS_URN
 
 
 @pytest.mark.asyncio
@@ -91,8 +196,34 @@ async def test_fixture_gateway_reports_unknown_when_target_has_no_descendants() 
 
     assert evidence.downstream_count == 0
     assert evidence.affected_assets == []
-    assert evidence.unknowns == ["No downstream lineage was returned."]
+    assert evidence.unknowns == [
+        "No downstream lineage was returned.",
+        "Field-level lineage is unavailable for northstar.archive.orders.customer_id.",
+        "Ownership metadata coverage is unavailable because no downstream assets were returned.",
+        "Quality metadata coverage is unavailable because no downstream assets were returned.",
+    ]
     assert evidence.field_lineage_available is False
+
+
+@pytest.mark.asyncio
+async def test_fixture_gateway_lists_field_lineage_and_metadata_gaps_deterministically() -> None:
+    gateway = FixtureDataHubGateway(FIXTURE_PATH)
+    required_addition = MigrationChange(
+        kind=ChangeKind.ADD_COLUMN,
+        table=TableRef(schema="commerce", name="orders"),
+        column="required_note",
+        new_type="text",
+        nullable=False,
+        source_sql="ALTER TABLE commerce.orders ADD COLUMN required_note text NOT NULL",
+    )
+
+    evidence = await gateway.collect_evidence(ORDERS_URN, required_addition)
+
+    assert evidence.unknowns == [
+        "Field-level lineage is unavailable for northstar.commerce.orders.required_note.",
+        "Ownership metadata is incomplete for 1 of 7 affected assets.",
+        "Quality metadata is incomplete for 3 of 7 affected assets.",
+    ]
 
 
 @pytest.mark.asyncio

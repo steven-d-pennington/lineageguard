@@ -1,5 +1,5 @@
 from pglast import ast, parse_sql
-from pglast.enums import AlterTableType, ObjectType
+from pglast.enums import AlterTableType, ConstrType, ObjectType
 from pglast.stream import RawStream
 
 from lineageguard_api.domain import ChangeKind, MigrationChange, TableRef
@@ -72,7 +72,10 @@ def parse_migration(sql: str) -> list[MigrationChange]:
                 table=_table(node.relation),
                 column=definition.colname,
                 new_type=RawStream()(definition.typeName),
-                nullable=not definition.is_not_null,
+                nullable=not any(
+                    constraint.contype is ConstrType.CONSTR_NOTNULL
+                    for constraint in (definition.constraints or ())
+                ),
                 source_sql=source_sql,
             )
         ]

@@ -2,9 +2,30 @@ import httpx
 import pytest
 
 from lineageguard_api.app import create_app
+from lineageguard_api.domain import AssetCandidate, EvidenceBundle, MigrationChange, TableRef
+from lineageguard_api.errors import IntegrationUnavailableError
+from lineageguard_api.orchestrator import AnalysisOrchestrator
+from lineageguard_api.report_generator import DeterministicReportGenerator
 
 
 ORDERS_URN = "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.commerce.orders,PROD)"
+
+
+class UnavailableGateway:
+    async def search_assets(self, table: TableRef) -> list[AssetCandidate]:
+        return [
+            AssetCandidate(
+                urn=ORDERS_URN,
+                name="orders",
+                platform="postgres",
+                database="northstar",
+                qualified_name="northstar.commerce.orders",
+                exact_match=True,
+            )
+        ]
+
+    async def collect_evidence(self, urn: str, change: MigrationChange) -> EvidenceBundle:
+        raise IntegrationUnavailableError("DataHub integration is unavailable.")
 
 
 @pytest.mark.asyncio
@@ -25,6 +46,25 @@ async def test_analyze_route_returns_complete_high_risk_assessment() -> None:
 
 
 @pytest.mark.asyncio
+async def test_analyze_route_stages_non_null_additions_and_never_labels_them_low_risk() -> None:
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_app()), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/api/assessments/analyze",
+            json={
+                "sql": "ALTER TABLE commerce.orders ADD COLUMN required_note text NOT NULL;"
+            },
+        )
+
+    payload = response.json()
+    assert response.status_code == 200
+    assert payload["assessment"]["change"]["nullable"] is False
+    assert payload["assessment"]["score"]["risk_label"] in {"medium", "high", "critical"}
+    assert any("backfill" in step.lower() for step in payload["assessment"]["rollout_steps"])
+
+
+@pytest.mark.asyncio
 async def test_analyze_route_rejects_data_change_sql() -> None:
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=create_app()), base_url="http://test"
@@ -37,6 +77,25 @@ async def test_analyze_route_rejects_data_change_sql() -> None:
     assert response.json() == {
         "code": "unsupported_migration",
         "message": "Only ALTER TABLE schema changes are supported.",
+    }
+
+
+@pytest.mark.asyncio
+async def test_analyze_route_maps_an_unavailable_integration_to_a_typed_503() -> None:
+    app = create_app()
+    app.state.orchestrator = AnalysisOrchestrator(UnavailableGateway(), DeterministicReportGenerator())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/api/assessments/analyze",
+            json={"sql": "ALTER TABLE commerce.orders RENAME COLUMN customer_id TO buyer_id;"},
+        )
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "code": "integration_unavailable",
+        "message": "DataHub integration is unavailable.",
     }
 
 
@@ -75,6 +134,24 @@ async def test_analyze_route_returns_candidates_for_ambiguous_asset() -> None:
     assert response.status_code == 200
     assert response.json()["status"] == "needs_asset_confirmation"
     assert len(response.json()["candidates"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_analyze_route_returns_a_typed_no_match_outcome() -> None:
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_app()), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/api/assessments/analyze",
+            json={"sql": "ALTER TABLE warehouse.commerce.orders ADD COLUMN buyer_id text;"},
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "asset_not_found",
+        "candidates": [],
+        "message": "No asset candidate matched warehouse.commerce.orders.",
+    }
 
 
 @pytest.mark.asyncio

@@ -4,17 +4,27 @@
       "urn": "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.commerce.orders,PROD)",
       "name": "orders",
       "platform": "postgres",
+      "database": "northstar",
       "qualified_name": "northstar.commerce.orders",
       "schema": "commerce",
-      "fields": ["order_id", "customer_id", "order_total", "created_at"]
+      "fields": [
+        {"name": "order_id", "data_type": "bigint"},
+        {"name": "customer_id", "data_type": "uuid"},
+        {"name": "order_total", "data_type": "numeric(12,2)"},
+        {"name": "created_at", "data_type": "timestamp with time zone"}
+      ]
     },
     {
       "urn": "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.archive.orders,PROD)",
       "name": "orders",
       "platform": "postgres",
+      "database": "northstar",
       "qualified_name": "northstar.archive.orders",
       "schema": "archive",
-      "fields": ["order_id", "archived_at"]
+      "fields": [
+        {"name": "order_id", "data_type": "bigint"},
+        {"name": "archived_at", "data_type": "timestamp with time zone"}
+      ]
     }
   ],
   "lineage": {

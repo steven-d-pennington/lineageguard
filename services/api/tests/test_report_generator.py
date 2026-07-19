@@ -9,9 +9,11 @@ from lineageguard_api.domain import (
     ChangeKind,
     EvidenceBundle,
     EvidenceClaim,
+    FieldTypeEvidence,
     MigrationChange,
     ScoreCard,
     TableRef,
+    TypeChangeClassification,
 )
 from lineageguard_api.report_generator import DeterministicReportGenerator
 
@@ -35,9 +37,10 @@ def evidence() -> EvidenceBundle:
             AssetRef(
                 urn="urn:li:dashboard:revenue",
                 name="Revenue",
-                entity_type="dashboard",
-                hop=2,
-                owner_names=["Finance"],
+            entity_type="dashboard",
+            hop=2,
+            owner_names=["Finance"],
+            quality_checks=["freshness"],
             )
         ],
         downstream_count=1,
@@ -50,13 +53,16 @@ def evidence() -> EvidenceBundle:
     )
 
 
-def score() -> ScoreCard:
+def score(
+    type_change_classification: TypeChangeClassification | None = None,
+) -> ScoreCard:
     return ScoreCard(
         risk_score=50,
         risk_label="medium",
         confidence_score=80,
         confidence_label="high",
         risk_factors=[],
+        type_change_classification=type_change_classification,
     )
 
 
@@ -110,6 +116,88 @@ async def test_generator_uses_operation_specific_templates(
 
 
 @pytest.mark.asyncio
+async def test_generator_stages_a_non_null_addition_before_enforcing_the_constraint() -> None:
+    required_column = change(ChangeKind.ADD_COLUMN).model_copy(
+        update={"column": "required_note", "nullable": False}
+    )
+
+    narrative = await DeterministicReportGenerator().generate(
+        required_column, evidence(), score()
+    )
+
+    assert any("backfill" in step.lower() for step in narrative["rollout_steps"])
+    assert any("not null" in step.lower() for step in narrative["rollout_steps"])
+    assert all("deploy the nullable column" not in step.lower() for step in narrative["rollout_steps"])
+
+
+@pytest.mark.asyncio
+async def test_generator_uses_distinct_guidance_for_numeric_narrowing_and_widening() -> None:
+    type_change = change(ChangeKind.CHANGE_TYPE).model_copy(
+        update={"column": "order_total", "new_type": "numeric(8,2)"}
+    )
+    type_evidence = evidence().model_copy(
+        update={
+            "target_field_type": FieldTypeEvidence(
+                field_name="order_total",
+                data_type="numeric(12,2)",
+                source_urn="urn:li:dataset:orders",
+            )
+        }
+    )
+    generator = DeterministicReportGenerator()
+
+    narrowing = await generator.generate(
+        type_change,
+        type_evidence,
+        score(TypeChangeClassification.NUMERIC_NARROWING),
+    )
+    widening = await generator.generate(
+        type_change.model_copy(update={"new_type": "numeric(16,2)"}),
+        type_evidence,
+        score(TypeChangeClassification.NUMERIC_WIDENING),
+    )
+
+    assert any("narrow" in step.lower() for step in narrowing["rollout_steps"])
+    assert any("truncation" in step.lower() for step in narrowing["validation_steps"])
+    assert any("widen" in step.lower() for step in widening["rollout_steps"])
+    assert all("truncation" not in step.lower() for step in widening["validation_steps"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("migration", "description"),
+    [
+        (
+            change(ChangeKind.ADD_COLUMN).model_copy(
+                update={"column": "delivery_notes", "new_type": "text", "nullable": True}
+            ),
+            "Add nullable column delivery_notes of type text to table commerce.orders.",
+        ),
+        (
+            change(ChangeKind.RENAME_COLUMN),
+            "Rename column customer_id to buyer_id on table commerce.orders.",
+        ),
+        (
+            change(ChangeKind.DROP_COLUMN),
+            "Drop column customer_id from table commerce.orders.",
+        ),
+        (
+            change(ChangeKind.CHANGE_TYPE).model_copy(
+                update={"column": "order_total", "old_type": "numeric(12,2)", "new_type": "numeric(8,2)"}
+            ),
+            "Change column order_total on table commerce.orders from type numeric(12,2) to numeric(8,2).",
+        ),
+    ],
+)
+async def test_generator_summary_describes_the_actual_migration_in_plain_language(
+    migration: MigrationChange, description: str
+) -> None:
+    narrative = await DeterministicReportGenerator().generate(migration, evidence(), score())
+
+    assert narrative["summary"] == f"Medium risk: {description} It affects 1 downstream asset."
+
+
+@pytest.mark.asyncio
 async def test_generator_is_deterministic_and_claims_are_grounded() -> None:
     generator = DeterministicReportGenerator()
 
@@ -153,15 +241,18 @@ async def test_generator_sorts_claims_by_evidence_urn_for_permuted_assets() -> N
     [
         ("unknown", None, []),
         ("complete", None, []),
+        ("asset_not_found", None, []),
+        ("needs_asset_confirmation", None, []),
         (
             "complete",
             Assessment(**assessment_payload()),
             [
                 AssetCandidate(
-                    urn="urn:li:dataset:orders",
-                    name="orders",
-                    platform="postgres",
-                    qualified_name="commerce.orders",
+                urn="urn:li:dataset:orders",
+                name="orders",
+                platform="postgres",
+                database="northstar",
+                qualified_name="commerce.orders",
                     exact_match=True,
                 )
             ],
@@ -174,3 +265,15 @@ def test_analyze_result_rejects_invalid_status_and_contradictory_shapes(
 ) -> None:
     with pytest.raises(ValidationError):
         AnalyzeResult(status=status, assessment=assessment, candidates=candidates)
+
+
+def test_analyze_result_allows_a_recoverable_asset_not_found_outcome() -> None:
+    result = AnalyzeResult(
+        status="asset_not_found",
+        candidates=[],
+        assessment=None,
+        message="No asset candidate matched commerce.missing.",
+    )
+
+    assert result.status == "asset_not_found"
+    assert result.message == "No asset candidate matched commerce.missing."

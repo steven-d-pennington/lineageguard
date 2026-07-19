@@ -5,9 +5,11 @@ from lineageguard_api.domain import (
     AssetRef,
     ChangeKind,
     EvidenceBundle,
+    FieldTypeEvidence,
     MigrationChange,
     ScoreFactor,
     TableRef,
+    TypeChangeClassification,
 )
 from lineageguard_api.scoring import score
 
@@ -36,19 +38,35 @@ def _evidence(**overrides: object) -> EvidenceBundle:
         "field_lineage_available": True,
     }
     values.update(overrides)
+    if "affected_assets" not in values:
+        downstream_count = int(values["downstream_count"])
+        dashboard_count = int(values["dashboard_count"])
+        ml_asset_count = int(values["ml_asset_count"])
+        critical_count = int(values["critical_count"])
+        owner_count = round(float(values["owner_coverage"]) * downstream_count)
+        quality_count = round(float(values["quality_coverage"]) * downstream_count)
+        affected_assets = []
+        for index in range(downstream_count):
+            if index < dashboard_count:
+                entity_type = "dashboard"
+            elif index < dashboard_count + ml_asset_count:
+                entity_type = "mlModel"
+            else:
+                entity_type = "dataset"
+            affected_assets.append(
+                AssetRef(
+                    urn=f"urn:asset:{index}",
+                    name=f"asset-{index}",
+                    entity_type=entity_type,
+                    owner_names=["owner"] if index < owner_count else [],
+                    critical=index < critical_count,
+                    quality_checks=["freshness"] if index < quality_count else [],
+                )
+            )
+        values["affected_assets"] = affected_assets
+        values["owner_coverage"] = owner_count / downstream_count if downstream_count else 0.0
+        values["quality_coverage"] = quality_count / downstream_count if downstream_count else 0.0
     return EvidenceBundle(**values)
-
-
-def _critical_assets(count: int) -> list[AssetRef]:
-    return [
-        AssetRef(
-            urn=f"urn:critical:{index}",
-            name=f"critical-{index}",
-            entity_type="dashboard",
-            critical=True,
-        )
-        for index in range(count)
-    ]
 
 
 def test_rename_with_business_consumers_is_high_risk() -> None:
@@ -57,7 +75,6 @@ def test_rename_with_business_consumers_is_high_risk() -> None:
         dashboard_count=2,
         ml_asset_count=1,
         critical_count=1,
-        affected_assets=_critical_assets(1),
         owner_coverage=0.8,
         quality_coverage=0.5,
     )
@@ -89,7 +106,6 @@ def test_nullable_addition_remains_low_risk_despite_many_consumers() -> None:
         dashboard_count=2,
         ml_asset_count=1,
         critical_count=1,
-        affected_assets=_critical_assets(1),
         owner_coverage=0.8,
         quality_coverage=0.5,
     )
@@ -99,13 +115,52 @@ def test_nullable_addition_remains_low_risk_despite_many_consumers() -> None:
     assert result.risk_label == "low"
 
 
+def test_non_null_addition_with_unknown_evidence_is_not_low_risk() -> None:
+    evidence = _evidence(
+        owner_coverage=0.0,
+        quality_coverage=0.0,
+        field_lineage_available=False,
+    )
+
+    result = score(_change(ChangeKind.ADD_COLUMN, nullable=False), evidence)
+
+    assert result.risk_label in {"medium", "high", "critical"}
+    assert "add_column_not_null" in {factor.code for factor in result.risk_factors}
+
+
+def test_numeric_type_narrowing_scores_higher_than_numeric_widening() -> None:
+    evidence = _evidence(
+        target_field_type=FieldTypeEvidence(
+            field_name="order_total",
+            data_type="numeric(12,2)",
+            source_urn="urn:orders",
+        )
+    )
+    narrowing = MigrationChange(
+        kind=ChangeKind.CHANGE_TYPE,
+        table=TableRef(schema="commerce", name="orders"),
+        column="order_total",
+        new_type="numeric(8,2)",
+        source_sql="ALTER TABLE commerce.orders ALTER COLUMN order_total TYPE numeric(8,2)",
+    )
+    widening = narrowing.model_copy(update={"new_type": "numeric(16,2)"})
+
+    narrowed_score = score(narrowing, evidence)
+    widened_score = score(widening, evidence)
+
+    assert narrowed_score.type_change_classification is TypeChangeClassification.NUMERIC_NARROWING
+    assert widened_score.type_change_classification is TypeChangeClassification.NUMERIC_WIDENING
+    assert narrowed_score.risk_score > widened_score.risk_score
+    assert "numeric_narrowing" in {factor.code for factor in narrowed_score.risk_factors}
+    assert "numeric_widening" in {factor.code for factor in widened_score.risk_factors}
+
+
 def test_all_factor_points_stay_within_the_design_category_budget() -> None:
     evidence = _evidence(
-        downstream_count=99,
+        downstream_count=198,
         dashboard_count=99,
         ml_asset_count=99,
         critical_count=3,
-        affected_assets=_critical_assets(3),
         owner_coverage=0.0,
         quality_coverage=0.0,
         field_lineage_available=False,
@@ -145,7 +200,6 @@ def test_all_factor_points_stay_within_the_design_category_budget() -> None:
                 dashboard_count=2,
                 ml_asset_count=1,
                 critical_count=3,
-                affected_assets=_critical_assets(3),
             ),
             "critical",
         ),
@@ -194,11 +248,23 @@ def test_asset_and_factor_reject_negative_count_like_values() -> None:
 
 def test_evidence_rejects_an_ungrounded_critical_count() -> None:
     with pytest.raises(ValidationError):
-        _evidence(critical_count=1)
+        EvidenceBundle(
+            target_urn="urn:orders",
+            downstream_count=0,
+            dashboard_count=0,
+            ml_asset_count=0,
+            critical_count=1,
+            owner_coverage=0.0,
+            quality_coverage=0.0,
+            field_lineage_available=True,
+        )
 
 
 def test_critical_factor_maps_only_marked_critical_asset_urns() -> None:
     evidence = _evidence(
+        downstream_count=3,
+        dashboard_count=1,
+        ml_asset_count=1,
         critical_count=2,
         affected_assets=[
             AssetRef(urn="urn:table:orders", name="orders", entity_type="table"),
@@ -211,13 +277,70 @@ def test_critical_factor_maps_only_marked_critical_asset_urns() -> None:
             AssetRef(
                 urn="urn:ml:forecast",
                 name="forecast model",
-                entity_type="ml_model",
+                entity_type="mlModel",
                 critical=True,
             ),
         ],
+        owner_coverage=0.0,
+        quality_coverage=0.0,
     )
 
     result = score(_change(ChangeKind.DROP_COLUMN), evidence)
     critical_factor = next(factor for factor in result.risk_factors if factor.code == "critical_assets")
 
     assert critical_factor.evidence_urns == ["urn:dashboard:revenue", "urn:ml:forecast"]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "field_name"),
+    [
+        ({"downstream_count": 1}, "downstream_count"),
+        ({"dashboard_count": 0}, "dashboard_count"),
+        ({"ml_asset_count": 0}, "ml_asset_count"),
+        ({"owner_coverage": 0.0}, "owner_coverage"),
+        ({"quality_coverage": 0.0}, "quality_coverage"),
+    ],
+)
+def test_evidence_rejects_totals_inconsistent_with_canonical_assets(
+    overrides: dict[str, object], field_name: str
+) -> None:
+    affected_assets = [
+        AssetRef(
+            urn="urn:dashboard:revenue",
+            name="Revenue",
+            entity_type="dashboard",
+            owner_names=["Finance"],
+            quality_checks=["freshness"],
+        ),
+        AssetRef(
+            urn="urn:ml:forecast",
+            name="Forecast",
+            entity_type="mlModel",
+        ),
+    ]
+    values: dict[str, object] = {
+        "target_urn": "urn:orders",
+        "affected_assets": affected_assets,
+        "downstream_count": 2,
+        "dashboard_count": 1,
+        "ml_asset_count": 1,
+        "critical_count": 0,
+        "owner_coverage": 0.5,
+        "quality_coverage": 0.5,
+        "field_lineage_available": True,
+    }
+    values.update(overrides)
+
+    with pytest.raises(ValidationError, match=field_name):
+        EvidenceBundle(**values)
+
+
+def test_evidence_preserves_per_asset_quality_provenance() -> None:
+    evidence = _evidence(
+        downstream_count=1,
+        dashboard_count=1,
+        owner_coverage=1.0,
+        quality_coverage=1.0,
+    )
+
+    assert evidence.affected_assets[0].quality_checks == ["freshness"]

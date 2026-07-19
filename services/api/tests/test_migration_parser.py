@@ -52,6 +52,24 @@ def test_change_type_renders_ast_type_name() -> None:
     assert change.new_type == "integer"
 
 
+def test_parse_not_null_addition_records_a_non_nullable_change() -> None:
+    [change] = parse_migration(
+        "ALTER TABLE commerce.orders ADD COLUMN required_note text NOT NULL;"
+    )
+
+    assert change.kind is ChangeKind.ADD_COLUMN
+    assert change.column == "required_note"
+    assert change.new_type == "text"
+    assert change.nullable is False
+
+
+def test_parse_nullable_addition_handles_an_absent_constraint_list() -> None:
+    [change] = parse_migration("ALTER TABLE commerce.orders ADD COLUMN optional_note text;")
+
+    assert change.kind is ChangeKind.ADD_COLUMN
+    assert change.nullable is True
+
+
 def test_rejects_data_mutation_sql() -> None:
     with pytest.raises(UnsupportedMigrationError, match="Only ALTER TABLE schema changes"):
         parse_migration("DELETE FROM commerce.orders;")

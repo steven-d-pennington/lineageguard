@@ -1,7 +1,11 @@
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from lineageguard_api.errors import AssetNotFoundError, UnsupportedMigrationError
+from lineageguard_api.errors import (
+    AssetNotFoundError,
+    IntegrationUnavailableError,
+    UnsupportedMigrationError,
+)
 from lineageguard_api.fixture_gateway import FixtureDataHubGateway
 from lineageguard_api.orchestrator import AnalysisOrchestrator
 from lineageguard_api.report_generator import DeterministicReportGenerator
@@ -42,6 +46,15 @@ def create_app() -> FastAPI:
         return JSONResponse(
             status_code=422,
             content={"code": "asset_not_found", "message": str(exc)},
+        )
+
+    @app.exception_handler(IntegrationUnavailableError)
+    async def integration_unavailable_handler(
+        _request: Request, exc: IntegrationUnavailableError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=503,
+            content={"code": "integration_unavailable", "message": str(exc)},
         )
 
     return app

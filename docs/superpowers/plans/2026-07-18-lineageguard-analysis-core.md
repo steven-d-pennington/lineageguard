@@ -949,6 +949,67 @@ git add services/api
 git commit -m "feat: expose migration assessment API"
 ```
 
+## Phase 1 Final-Review Corrections
+
+This correction section supersedes any earlier illustrative contract or implementation
+snippet in this plan where the behavior differs. It is part of the Phase 1 public
+contract and remains the adapter boundary for Phase 2.
+
+### Migration and candidate resolution
+
+- `ADD COLUMN ... NOT NULL` is detected from PostgreSQL `CONSTR_NOTNULL` constraints;
+  a missing AST constraint list means the new column is nullable.
+- Nullable additions retain the low-severity compatible path. Required additions use a
+  higher severity factor and a staged plan: introduce a compatible nullable column,
+  backfill it, validate writers and consumers, then enforce `NOT NULL` in a later
+  release. A required addition with unknown evidence must not be labeled low risk.
+- Fixture assets and `AssetCandidate` carry an explicit `database`. `search_assets`
+  case-insensitively matches a supplied table database before schema/name selection.
+  A schema-only suggestion is not marked `exact_match`; a database-qualified migration
+  that has no candidate must never collect evidence from a different database.
+- `AnalyzeResult` has three valid shapes: `complete`,
+  `needs_asset_confirmation` with at least two viable candidates, and the recoverable
+  `asset_not_found` outcome with no candidates, no assessment, and a nonblank message.
+
+### Canonical evidence contract
+
+- `AssetRef` preserves `quality_checks` with the asset that supplied them.
+  `EvidenceBundle` validates its downstream, dashboard, ML, critical, owner-coverage,
+  and quality-coverage values against canonical normalized `affected_assets` before
+  scoring. Zero affected assets have zero ownership and quality coverage.
+- Target schema types are represented by `FieldTypeEvidence(field_name, data_type,
+  source_urn)`. The source URN must equal the evidence target URN. The fixture gateway
+  resolves this evidence from target-field records and the orchestrator copies it to
+  `MigrationChange.old_type` only for a type-change assessment.
+- Numeric type classification is deterministic: narrowing receives a 40-point severity
+  factor, widening 15, unchanged numeric capacity 20, and unclassifiable type changes
+  retain the generic 30. Existing change severities remain within the approved 0-40
+  budget; all categories still sum to a raw maximum of 100.
+- Unknowns are deterministic and explicit: no downstream lineage first, missing
+  field-level lineage, then incomplete owner metadata and incomplete quality metadata.
+  For zero descendants, owner and quality coverage are reported as unavailable rather
+  than silently treated as complete.
+
+### API and report behavior
+
+- `IntegrationUnavailableError` maps to HTTP 503 with the stable body shape
+  `{\"code\": \"integration_unavailable\", \"message\": \"...\"}`. Fixture and
+  live/MCP evidence remain distinct; unavailability never receives fabricated evidence.
+- Reports summarize the real normalized change in plain language rather than enum text:
+  table, affected column, replacement column, nullability, and target type are included
+  whenever the operation supplies them. Numeric narrowing and widening use distinct
+  rollout and validation guidance.
+
+### Corrected acceptance checks
+
+- Test all four supported migrations plus nullable and required additions, database
+  qualification, typed no-match, canonical evidence mismatch rejection, integration
+  503, target field-type provenance, numeric narrowing/widening, unknowns, and
+  plain-language summaries.
+- Run `uv run pytest -q -W error`, `uv run ruff check src tests`, fixture JSON parsing
+  with required Northstar counts and fewer than 300 lines, plus real HTTP health, hero,
+  no-match, and controlled 503 requests before Phase 1 is accepted.
+
 ## Phase 1 Acceptance Gate
 
 Run from `services/api`:

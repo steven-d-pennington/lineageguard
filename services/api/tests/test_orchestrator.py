@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from lineageguard_api.domain import TypeChangeClassification
 from lineageguard_api.errors import AssetNotFoundError, IntegrationUnavailableError
 from lineageguard_api.fixture_gateway import FixtureDataHubGateway
 from lineageguard_api.orchestrator import AnalysisOrchestrator
@@ -56,6 +57,41 @@ async def test_analyze_rename_returns_high_risk_expand_contract_plan() -> None:
 
 
 @pytest.mark.asyncio
+async def test_analyze_non_null_addition_requires_a_staged_plan_and_is_not_low_risk() -> None:
+    result = await service().analyze(
+        "ALTER TABLE commerce.orders ADD COLUMN required_note text NOT NULL;", selected_urn=None
+    )
+
+    assert result.status == "complete"
+    assert result.assessment is not None
+    assert result.assessment.change.nullable is False
+    assert result.assessment.score.risk_label in {"medium", "high", "critical"}
+    assert any("backfill" in step.lower() for step in result.assessment.rollout_steps)
+    assert result.assessment.unknowns == [
+        "Field-level lineage is unavailable for northstar.commerce.orders.required_note.",
+        "Ownership metadata is incomplete for 1 of 7 affected assets.",
+        "Quality metadata is incomplete for 3 of 7 affected assets.",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_analyze_numeric_type_change_uses_fixture_type_evidence() -> None:
+    result = await service().analyze(
+        "ALTER TABLE commerce.orders ALTER COLUMN order_total TYPE numeric(8,2);",
+        selected_urn=None,
+    )
+
+    assert result.status == "complete"
+    assert result.assessment is not None
+    assert result.assessment.change.old_type == "numeric(12,2)"
+    assert (
+        result.assessment.score.type_change_classification
+        is TypeChangeClassification.NUMERIC_NARROWING
+    )
+    assert any("narrow" in step.lower() for step in result.assessment.rollout_steps)
+
+
+@pytest.mark.asyncio
 async def test_analyze_requires_confirmation_for_ambiguous_candidates() -> None:
     result = await service().analyze(
         "ALTER TABLE orders RENAME COLUMN customer_id TO buyer_id;", selected_urn=None
@@ -67,14 +103,27 @@ async def test_analyze_requires_confirmation_for_ambiguous_candidates() -> None:
 
 
 @pytest.mark.asyncio
-async def test_analyze_requires_confirmation_when_no_candidates_are_found() -> None:
+async def test_analyze_returns_a_typed_asset_not_found_outcome_when_no_candidates_are_found() -> None:
     result = await service().analyze(
         "ALTER TABLE commerce.missing ADD COLUMN buyer_id text;", selected_urn=None
     )
 
-    assert result.status == "needs_asset_confirmation"
+    assert result.status == "asset_not_found"
     assert result.candidates == []
     assert result.assessment is None
+    assert result.message == "No asset candidate matched commerce.missing."
+
+
+@pytest.mark.asyncio
+async def test_analyze_does_not_use_northstar_evidence_for_a_different_database() -> None:
+    result = await service().analyze(
+        "ALTER TABLE warehouse.commerce.orders ADD COLUMN buyer_id text;", selected_urn=None
+    )
+
+    assert result.status == "asset_not_found"
+    assert result.candidates == []
+    assert result.assessment is None
+    assert result.message == "No asset candidate matched warehouse.commerce.orders."
 
 
 @pytest.mark.asyncio
