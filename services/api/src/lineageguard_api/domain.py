@@ -83,3 +83,29 @@ class ScoreCard(BaseModel):
     confidence_score: int = Field(ge=0, le=100)
     confidence_label: str
     risk_factors: list[ScoreFactor]
+
+
+class EvidenceClaim(BaseModel):
+    text: str
+    evidence_urns: list[str] = Field(min_length=1)
+
+
+class Assessment(BaseModel):
+    id: str
+    change: MigrationChange
+    target_urn: str
+    score: ScoreCard
+    summary: str
+    claims: list[EvidenceClaim]
+    rollout_steps: list[str]
+    validation_steps: list[str]
+    rollback_conditions: list[str]
+    recommended_reviewers: list[str]
+    unknowns: list[str]
+    evidence: EvidenceBundle
+
+
+class AnalyzeResult(BaseModel):
+    status: str
+    candidates: list[AssetCandidate] = Field(default_factory=list)
+    assessment: Assessment | None = None
