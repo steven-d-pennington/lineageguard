@@ -12,7 +12,7 @@ from lineageguard_api.domain import (
     TypeChangeClassification,
 )
 from lineageguard_api.errors import IntegrationUnavailableError
-from lineageguard_api.mcp_gateway import McpDataHubGateway
+from lineageguard_api.mcp_gateway import McpDataHubGateway, _entity_name
 from lineageguard_api.scoring import score
 
 
@@ -542,3 +542,31 @@ async def test_add_column_uses_only_full_graph_lineage() -> None:
     assert [arguments for name, arguments in tools.calls if name == "get_lineage"] == [
         {"urn": TARGET_URN, "upstream": False, "max_hops": 3}
     ]
+
+
+@pytest.mark.parametrize(
+    ("urn", "expected_name"),
+    [
+        (
+            "urn:li:dataProcessInstance:lineageguard-customer-segmentation-training",
+            "lineageguard-customer-segmentation-training",
+        ),
+        (
+            "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.commerce.orders,PROD)",
+            "urn:li:dataPlatform:postgres,northstar.commerce.orders,PROD",
+        ),
+    ],
+)
+def test_entity_name_uses_a_stable_identifier_for_unnamed_technical_entities(
+    urn: str, expected_name: str
+) -> None:
+    assert _entity_name({"urn": urn}) == expected_name
+
+
+@pytest.mark.parametrize(
+    "urn",
+    ["", "not-a-datahub-urn", "urn:li:dataProcessInstance:", "urn:li:dataset:( )"],
+)
+def test_entity_name_rejects_unnamed_entities_with_invalid_urns(urn: str) -> None:
+    with pytest.raises(IntegrationUnavailableError, match="stable name"):
+        _entity_name({"urn": urn})

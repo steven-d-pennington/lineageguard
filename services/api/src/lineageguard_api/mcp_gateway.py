@@ -609,10 +609,24 @@ def _entity_name(entity: Mapping[str, object]) -> str:
         _text(schema_metadata, "name") if isinstance(schema_metadata, Mapping) else None
     ) or _text(entity, "name", "qualifiedName", "qualified_name") or (
         _text(properties, "name") if isinstance(properties, Mapping) else None
-    )
+    ) or _stable_identifier_from_urn(_text(entity, "urn"))
     if name is None:
         raise IntegrationUnavailableError("DataHub MCP entity is missing a stable name.")
     return name
+
+
+def _stable_identifier_from_urn(urn: str | None) -> str | None:
+    if urn is None:
+        return None
+    parts = urn.split(":", 3)
+    if len(parts) != 4 or parts[0] != "urn" or parts[1] != "li" or not parts[2].strip():
+        return None
+    identifier = parts[3].strip()
+    if identifier.startswith("("):
+        if not identifier.endswith(")"):
+            return None
+        identifier = identifier[1:-1].strip()
+    return identifier or None
 
 
 def _database_qualified_identity(entity: Mapping[str, object]) -> str:
