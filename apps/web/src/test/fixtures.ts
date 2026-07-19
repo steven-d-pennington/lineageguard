@@ -50,7 +50,7 @@ export const heroAssessment = assessmentSchema.parse({
       { urn: "urn:li:dataset:(urn:li:dataPlatform:snowflake,northstar.analytics.customer_health,PROD)", name: "customer_health", entity_type: "dataset", hop: 1, owner_names: ["Ana Kim"], quality_checks: ["customer health completeness"], critical: true, matched_field: "customer_id" },
       { urn: "urn:li:dataset:(urn:li:dataPlatform:snowflake,northstar.analytics.orders_daily,PROD)", name: "orders_daily", entity_type: "dataset", hop: 1, owner_names: ["Sam Lee"], quality_checks: [], critical: false, matched_field: "customer_id" },
       { urn: "urn:li:dataset:(urn:li:dataPlatform:snowflake,northstar.analytics.revenue_daily,PROD)", name: "revenue_daily", entity_type: "dataset", hop: 2, owner_names: ["Mia Patel"], quality_checks: [], critical: false, matched_field: "customer_id" },
-      { urn: "urn:li:dashboard:(looker,northstar-orders)", name: "Orders overview", entity_type: "dashboard", hop: 2, owner_names: ["Ana Kim"], quality_checks: [], critical: false },
+      { urn: "urn:li:dashboard:(looker,northstar-orders)", name: "Orders overview", entity_type: "dashboard", hop: 2, owner_names: ["Ana Kim"], quality_checks: ["dashboard freshness"], critical: false },
       { urn: "urn:li:dashboard:(looker,northstar-revenue)", name: "Revenue overview", entity_type: "dashboard", hop: 3, owner_names: ["Sam Lee"], quality_checks: [], critical: false },
       { urn: "urn:li:mlModel:(northstar,customer-risk)", name: "customer-risk", entity_type: "ml_model", hop: 3, owner_names: [], quality_checks: ["model input freshness"], critical: false },
     ],

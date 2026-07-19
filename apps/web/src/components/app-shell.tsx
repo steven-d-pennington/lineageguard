@@ -16,7 +16,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           <Link href="/history">Assessment history</Link>
         </nav>
         <span className="environment">
-          <i aria-hidden="true" /> DataHub evidence
+          DataHub evidence
         </span>
       </header>
       {children}

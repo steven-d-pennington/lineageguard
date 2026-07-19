@@ -5,7 +5,7 @@ import { AppShell } from "./app-shell";
 
 describe("AppShell", () => {
   it("exposes the product and primary navigation", () => {
-    render(
+    const { container } = render(
       <AppShell>
         <main>Content</main>
       </AppShell>,
@@ -24,5 +24,6 @@ describe("AppShell", () => {
       "#main-content",
     );
     expect(screen.getByText("DataHub evidence")).toBeVisible();
+    expect(container.querySelector(".environment i")).not.toBeInTheDocument();
   });
 });

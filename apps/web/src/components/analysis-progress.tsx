@@ -20,12 +20,14 @@ export function AnalysisProgress({ state, assessment }: AnalysisProgressProps) {
   }
 
   const lineageUnavailable = !assessment?.evidence.field_lineage_available;
+  const zeroDescendants = assessment?.evidence.downstream_count === 0;
+  const uncertainty = lineageUnavailable || zeroDescendants;
   return (
     <section className="analysis-progress" aria-label="Evidence collection progress">
       <ol>
         {stages.map((stage) => <li key={stage}>{stage}</li>)}
       </ol>
-      {lineageUnavailable ? <p className="evidence-uncertainty">Field lineage is unavailable; zero descendants is uncertain evidence, not a safe result.</p> : null}
+      {uncertainty ? <p className="evidence-uncertainty">{lineageUnavailable ? "Field lineage is unavailable; " : ""}Zero descendants are still uncertain evidence, not a safe result.</p> : null}
     </section>
   );
 }

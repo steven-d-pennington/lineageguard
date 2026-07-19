@@ -6,7 +6,6 @@
   --blueprint: #315cff;
   --signal: #d98216;
   --fault: #b8322a;
-  --verified: #08766d;
   --rule: #c9d1d4;
   --surface: #ffffff;
   --focus: #0b57d0;
@@ -94,15 +93,6 @@ a {
 .environment {
   justify-self: end;
   font: 12px/1 var(--font-mono), monospace;
-}
-
-.environment i {
-  display: inline-block;
-  width: 8px;
-  height: 8px;
-  margin-right: 8px;
-  border-radius: 50%;
-  background: var(--verified);
 }
 
 .work-surface {
@@ -284,6 +274,7 @@ a {
 
 .migration-editor textarea {
   width: 100%;
+  overflow-wrap: anywhere;
   resize: vertical;
   border: 1px solid var(--carbon);
   border-radius: 0;
