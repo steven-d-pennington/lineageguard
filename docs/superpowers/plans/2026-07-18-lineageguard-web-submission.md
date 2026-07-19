@@ -600,6 +600,19 @@ git commit -m "feat: review and publish DataHub assessments"
 
 ### Task 6: Add optional structured AI report generation
 
+**Critical-path decision:** defer this optional adapter until after Task 7 and the
+complete submission gate pass. The deterministic generator already produces the
+grounded safety narrative and remains the demo default. This task must not block
+the DataHub workflow, browser verification, or submission artifacts.
+
+If implemented later, use the Responses API through the existing `httpx` dependency
+with Structured Outputs, `store: false`, an injected timeout-bounded client, and a
+`SecretStr` API key. Send the resolved change without `source_sql`, evidence, and
+deterministic score only. Catch only a dedicated report-generation failure and fall
+back to the deterministic generator with the exact same change/evidence/score plus
+one AI-unavailable disclosure; never catch or mask parser, gateway, scoring, or
+domain-validation failures. Keep all tests offline with an HTTP mock transport.
+
 **Files:**
 - Create: `services/api/src/lineageguard_api/openai_report_generator.py`
 - Create: `services/api/tests/test_openai_report_generator.py`
