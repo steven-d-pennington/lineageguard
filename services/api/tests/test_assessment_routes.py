@@ -200,6 +200,43 @@ async def test_publish_refreshes_hidden_mcp_history_before_the_history_route_que
 
 
 @pytest.mark.asyncio
+async def test_publish_reports_typed_503_when_post_save_history_discovery_fails() -> None:
+    class DiscoveryFailureTools:
+        simulation = False
+
+        def has_tool(self, _name: str) -> bool:
+            return False
+
+        async def refresh_tools(self) -> set[str]:
+            raise OSError("stdio unavailable")
+
+        async def call(self, name: str, _arguments: dict[str, object]) -> dict[str, object]:
+            if name in {"save_document", "add_structured_properties"}:
+                return {"success": True}
+            raise AssertionError(name)
+
+    app = create_app()
+    app.state.publication_tools = DiscoveryFailureTools()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
+    ) as client:
+        analyzed = await client.post(
+            "/api/assessments/analyze",
+            json={"sql": "ALTER TABLE commerce.orders RENAME COLUMN customer_id TO buyer_id;"},
+        )
+        assessment_id = analyzed.json()["assessment"]["id"]
+        preview = await client.post(f"/api/assessments/{assessment_id}/publication-preview", json={})
+        response = await client.post(
+            f"/api/assessments/{assessment_id}/publish",
+            json={"preview_digest": preview.json()["digest"], "confirmed": True},
+        )
+
+    assert response.status_code == 503
+    assert response.json()["code"] == "integration_unavailable"
+    assert "Assessment document was saved" in response.json()["message"]
+
+
+@pytest.mark.asyncio
 async def test_analyze_route_stages_non_null_additions_and_never_labels_them_low_risk() -> None:
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=create_app()), base_url="http://test"

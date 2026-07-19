@@ -79,6 +79,41 @@ def test_preview_digest_is_deterministic_and_snapshot_is_deeply_immutable(
     assert stored.plan.items[0].arguments["related_assets"] == [hero_assessment.target_urn]
 
 
+@pytest.mark.parametrize(
+    "forbidden_field, forbidden_value",
+    [
+        ("id", "tampered-id"),
+        ("target_urn", "urn:li:dataset:tampered"),
+        ("claims", []),
+        ("evidence", {}),
+        ("score", {}),
+        ("change", {}),
+        ("unexpected", "value"),
+    ],
+)
+def test_preview_factory_rejects_non_narrative_mapping_fields(
+    hero_assessment: Assessment, forbidden_field: str, forbidden_value: object
+) -> None:
+    with pytest.raises(ValueError, match="Extra inputs are not permitted"):
+        create_preview(hero_assessment, {forbidden_field: forbidden_value}, date(2026, 7, 18))
+
+
+def test_preview_factory_allows_every_documented_narrative_edit(hero_assessment: Assessment) -> None:
+    edits = {
+        "summary": "Reviewed rollout summary.",
+        "rollout_steps": ["Deploy after approval."],
+        "validation_steps": ["Verify consumer queries."],
+        "rollback_conditions": ["Rollback on error budget breach."],
+        "recommended_reviewers": ["data-platform"],
+        "unknowns": ["Verify the delayed dashboard refresh."],
+    }
+
+    preview = create_preview(hero_assessment, edits, date(2026, 7, 18))
+
+    for field_name, value in edits.items():
+        assert getattr(preview.reviewed_assessment, field_name) == value
+
+
 class RecordingTools:
     simulation = False
 

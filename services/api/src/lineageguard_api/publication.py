@@ -80,8 +80,11 @@ def build_mutation_plan(assessment: Assessment, publication_date: date) -> Mutat
 def create_preview(
     assessment: Assessment, edits: NarrativeEdits | Mapping[str, object], publication_date: date
 ) -> PublicationPreview:
-    values = edits.model_dump(exclude_none=True) if isinstance(edits, NarrativeEdits) else dict(edits)
-    reviewed = assessment.model_copy(update=values, deep=True)
+    normalized_edits = (
+        edits if isinstance(edits, NarrativeEdits) else NarrativeEdits.model_validate(edits)
+    )
+    values = normalized_edits.model_dump(exclude_none=True)
+    reviewed = Assessment.model_validate({**assessment.model_dump(), **values})
     plan = build_mutation_plan(reviewed, publication_date)
     digest = _digest({"assessment": reviewed.model_dump(mode="json"), "plan": plan.model_dump(mode="json")})
     return PublicationPreview(digest=digest, plan=plan, reviewed_assessment=reviewed)
