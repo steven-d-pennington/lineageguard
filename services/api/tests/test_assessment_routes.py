@@ -95,6 +95,28 @@ async def test_analyze_route_uses_selected_candidate() -> None:
 
 
 @pytest.mark.asyncio
+async def test_analyze_route_rejects_unknown_selected_asset() -> None:
+    missing_urn = "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.missing.orders,PROD)"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_app(), raise_app_exceptions=False),
+        base_url="http://test",
+    ) as client:
+        response = await client.post(
+            "/api/assessments/analyze",
+            json={
+                "sql": "ALTER TABLE commerce.orders RENAME COLUMN customer_id TO buyer_id;",
+                "selected_urn": missing_urn,
+            },
+        )
+
+    assert response.status_code == 422
+    assert response.json() == {
+        "code": "asset_not_found",
+        "message": f"Selected asset was not found: {missing_urn}",
+    }
+
+
+@pytest.mark.asyncio
 async def test_analyze_route_rejects_malformed_request() -> None:
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=create_app()), base_url="http://test"
