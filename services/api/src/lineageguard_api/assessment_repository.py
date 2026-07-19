@@ -33,11 +33,11 @@ class InMemoryAssessmentRepository:
         """Return a matching preview exactly once before a write can begin."""
         self.get(assessment_id)
         try:
-            preview = self._previews.pop(assessment_id)
+            preview = self._previews[assessment_id]
         except KeyError as exc:
             raise StalePublicationPreviewError("No current publication preview exists.") from exc
         if preview.digest != digest:
             raise StalePublicationPreviewError(
                 "Publication preview is missing, stale, or does not match."
             )
-        return preview.model_copy(deep=True)
+        return self._previews.pop(assessment_id).model_copy(deep=True)

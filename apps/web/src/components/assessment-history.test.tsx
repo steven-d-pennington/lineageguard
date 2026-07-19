@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { getHistory } from "@/lib/api";
@@ -7,7 +7,29 @@ import { AssessmentHistory } from "./assessment-history";
 
 vi.mock("@/lib/api", () => ({ getHistory: vi.fn() }));
 
-afterEach(() => { cleanup(); vi.clearAllMocks(); });
+const stateWriteTracker = vi.hoisted(() => ({ afterUnmount: 0, unmounted: false }));
+
+vi.mock("react", async (importOriginal) => {
+  const original = await importOriginal<typeof import("react")>();
+  return {
+    ...original,
+    useState<T>(initialState: T | (() => T)) {
+      const [state, setState] = original.useState(initialState);
+      const trackedSetState: typeof setState = (nextState) => {
+        if (stateWriteTracker.unmounted) stateWriteTracker.afterUnmount += 1;
+        setState(nextState);
+      };
+      return [state, trackedSetState] as const;
+    },
+  };
+});
+
+afterEach(() => {
+  cleanup();
+  vi.clearAllMocks();
+  stateWriteTracker.afterUnmount = 0;
+  stateWriteTracker.unmounted = false;
+});
 
 describe("AssessmentHistory", () => {
   it("does not request unscoped history and asks for an asset", () => {
@@ -46,5 +68,28 @@ describe("AssessmentHistory", () => {
     fireEvent.click(screen.getByRole("button", { name: "Load history" }));
     expect(await screen.findByText("Two")).toBeVisible();
     expect(screen.queryByText(/modified|1970/i)).not.toBeInTheDocument();
+  });
+
+  it("invalidates a deferred history response when unmounted", async () => {
+    let resolveHistory!: (items: [{ urn: string; title: string; modified_at: null }]) => void;
+    const pending = new Promise<[{ urn: string; title: string; modified_at: null }]>((resolve) => {
+      resolveHistory = resolve;
+    });
+    vi.mocked(getHistory).mockReturnValue(pending);
+    const { unmount } = render(<AssessmentHistory />);
+
+    fireEvent.change(screen.getByLabelText("Asset URN"), { target: { value: "urn:li:dataset:orders" } });
+    fireEvent.click(screen.getByRole("button", { name: "Load history" }));
+    const signal = vi.mocked(getHistory).mock.calls[0][1];
+    stateWriteTracker.unmounted = true;
+    unmount();
+    expect(signal?.aborted).toBe(true);
+
+    await act(async () => {
+      resolveHistory([{ urn: "urn:li:document:late", title: "Late", modified_at: null }]);
+      await pending;
+    });
+
+    expect(stateWriteTracker.afterUnmount).toBe(0);
   });
 });

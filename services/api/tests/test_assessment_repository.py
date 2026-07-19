@@ -29,7 +29,7 @@ def test_consume_preview_returns_it_once_and_removes_it() -> None:
         repository.consume_preview(assessment.id, preview.digest)
 
 
-def test_mismatched_digest_also_requires_a_fresh_preview() -> None:
+def test_mismatched_digest_preserves_the_current_preview_for_a_matching_consumer() -> None:
     assessment = asyncio.run(
         AnalysisOrchestrator(
             FixtureDataHubGateway(Path("tests/fixtures/northstar_context.json")), DeterministicReportGenerator()
@@ -43,5 +43,6 @@ def test_mismatched_digest_also_requires_a_fresh_preview() -> None:
 
     with pytest.raises(StalePublicationPreviewError):
         repository.consume_preview(assessment.id, "wrong-digest")
+    assert repository.consume_preview(assessment.id, preview.digest).digest == preview.digest
     with pytest.raises(StalePublicationPreviewError):
         repository.consume_preview(assessment.id, preview.digest)

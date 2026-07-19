@@ -18,7 +18,10 @@ export function AssessmentHistory() {
   const requestRef = useRef(0);
   const outcomeRef = useRef<HTMLHeadingElement | null>(null);
 
-  useEffect(() => () => controllerRef.current?.abort(), []);
+  useEffect(() => () => {
+    controllerRef.current?.abort();
+    requestRef.current += 1;
+  }, []);
   useEffect(() => {
     if (state.kind === "error" || state.kind === "complete") outcomeRef.current?.focus();
   }, [state.kind]);
