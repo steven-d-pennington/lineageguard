@@ -415,7 +415,7 @@ def _assessment_history_items(
 ) -> list[AssessmentHistoryItem]:
     """Decode the Core 1.6 / MCP 0.6 document-search shape deterministically."""
     if "searchResults" not in payload:
-        return []
+        raise IntegrationUnavailableError("DataHub MCP search_documents container is missing.")
     related_document_urns = _target_related_document_urns(target)
     records: dict[str, AssessmentHistoryItem] = {}
     for document in _search_result_entities(payload["searchResults"], "search_documents"):

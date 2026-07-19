@@ -10,7 +10,12 @@ from lineageguard_api.fixture_gateway import FixtureDataHubGateway
 from lineageguard_api.fixture_publication import FixturePublicationTools
 from lineageguard_api.mcp_gateway import McpDataHubGateway
 from lineageguard_api.orchestrator import AnalysisOrchestrator
-from lineageguard_api.publication import build_mutation_plan, create_preview, execute_mutation_plan
+from lineageguard_api.publication import (
+    build_mutation_plan,
+    create_preview,
+    execute_mutation_plan,
+    refresh_document_search,
+)
 from lineageguard_api.report_generator import DeterministicReportGenerator
 from lineageguard_api.errors import IntegrationUnavailableError
 
@@ -254,3 +259,88 @@ async def test_mcp_history_uses_v060_document_info_title() -> None:
             "modified_at": "1720000000000",
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_refresh_document_search_retries_until_mcp_advertises_history_tool() -> None:
+    class RefreshingTools:
+        simulation = False
+
+        def __init__(self) -> None:
+            self.refreshes = 0
+
+        def has_tool(self, name: str) -> bool:
+            return name == "search_documents" and self.refreshes == 2
+
+        async def refresh_tools(self) -> set[str]:
+            self.refreshes += 1
+            return {"search_documents"} if self.refreshes == 2 else set()
+
+    tools = RefreshingTools()
+    await refresh_document_search(tools, retry_delay_seconds=0)
+
+    assert tools.refreshes == 2
+
+
+@pytest.mark.asyncio
+async def test_refresh_document_search_reports_saved_document_when_discovery_fails() -> None:
+    class BrokenRefreshTools:
+        simulation = False
+
+        async def refresh_tools(self) -> set[str]:
+            raise OSError("stdio unavailable")
+
+        def has_tool(self, _name: str) -> bool:
+            return False
+
+    with pytest.raises(
+        IntegrationUnavailableError,
+        match="Assessment document was saved, but DataHub history discovery is unavailable",
+    ):
+        await refresh_document_search(BrokenRefreshTools(), retry_delay_seconds=0)
+
+
+@pytest.mark.asyncio
+async def test_refresh_document_search_reports_saved_document_when_tool_never_appears() -> None:
+    class MissingToolRefreshTools:
+        simulation = False
+
+        async def refresh_tools(self) -> set[str]:
+            return set()
+
+        def has_tool(self, _name: str) -> bool:
+            return False
+
+    with pytest.raises(
+        IntegrationUnavailableError,
+        match="search_documents was not advertised after 2 refresh attempts",
+    ):
+        await refresh_document_search(
+            MissingToolRefreshTools(), attempts=2, retry_delay_seconds=0
+        )
+
+
+@pytest.mark.asyncio
+async def test_mcp_history_returns_honest_empty_without_call_when_document_search_is_hidden() -> None:
+    class HiddenHistoryTools(HistoryTools):
+        def has_tool(self, _name: str) -> bool:
+            return False
+
+        async def call(self, name: str, arguments: dict[str, object]) -> dict[str, object]:
+            raise AssertionError(f"history must not call hidden tool: {name} {arguments}")
+
+    target_urn = "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.commerce.orders,PROD)"
+    assert await McpDataHubGateway(HiddenHistoryTools(target_urn)).assessment_history(target_urn) == []
+
+
+@pytest.mark.asyncio
+async def test_mcp_history_rejects_malformed_advertised_document_search_payload() -> None:
+    class MalformedHistoryTools(HistoryTools):
+        async def call(self, name: str, arguments: dict[str, object]) -> dict[str, object]:
+            if name == "search_documents":
+                return {"documents": []}
+            return await super().call(name, arguments)
+
+    target_urn = "urn:li:dataset:(urn:li:dataPlatform:postgres,northstar.commerce.orders,PROD)"
+    with pytest.raises(IntegrationUnavailableError, match="search_documents container is missing"):
+        await McpDataHubGateway(MalformedHistoryTools(target_urn)).assessment_history(target_urn)

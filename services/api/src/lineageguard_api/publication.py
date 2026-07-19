@@ -1,8 +1,9 @@
+import asyncio
 import hashlib
 import json
 from collections.abc import Mapping
 from datetime import date
-from typing import Any, Protocol
+from typing import Any, Awaitable, Callable, Protocol
 
 from pydantic import BaseModel, ConfigDict
 
@@ -14,6 +15,7 @@ from lineageguard_api.domain import (
     PublicationPreview,
     PublishResult,
 )
+from lineageguard_api.errors import IntegrationUnavailableError
 
 
 class NarrativeEdits(BaseModel):
@@ -31,6 +33,14 @@ class MutationTools(Protocol):
     simulation: bool
 
     async def call(self, name: str, arguments: dict[str, object]) -> dict[str, object]: ...
+
+
+class McpDiscoveryTools(Protocol):
+    simulation: bool
+
+    async def refresh_tools(self) -> set[str]: ...
+
+    def has_tool(self, name: str) -> bool: ...
 
 
 def build_mutation_plan(assessment: Assessment, publication_date: date) -> MutationPlan:
@@ -99,6 +109,42 @@ async def execute_mutation_plan(plan: MutationPlan, tools: MutationTools) -> Pub
         status="complete" if succeeded == len(results) else "failed" if succeeded == 0 else "partial",
         results=results,
         simulation=bool(getattr(tools, "simulation", False)),
+    )
+
+
+async def refresh_document_search(
+    tools: McpDiscoveryTools,
+    *,
+    attempts: int = 5,
+    retry_delay_seconds: float = 1,
+    sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
+) -> None:
+    """Refresh dynamic MCP discovery after a real document write.
+
+    DataHub advertises ``search_documents`` only after documents exist.  A
+    successful save is durable even when the following discovery cannot see the
+    tool yet, so the raised error says exactly that rather than implying the
+    mutation was rolled back.
+    """
+    if bool(getattr(tools, "simulation", False)):
+        return
+    if attempts < 1:
+        raise ValueError("attempts must be at least one")
+    for attempt in range(attempts):
+        try:
+            await tools.refresh_tools()
+        except Exception as exc:
+            raise IntegrationUnavailableError(
+                "Assessment document was saved, but DataHub history discovery is unavailable: "
+                f"MCP refresh failed: {exc}"
+            ) from exc
+        if tools.has_tool("search_documents"):
+            return
+        if attempt < attempts - 1:
+            await sleep(retry_delay_seconds)
+    raise IntegrationUnavailableError(
+        "Assessment document was saved, but DataHub history discovery is unavailable: "
+        f"search_documents was not advertised after {attempts} refresh attempts."
     )
 
 

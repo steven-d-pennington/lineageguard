@@ -5,7 +5,12 @@ from pydantic import BaseModel, ConfigDict, StrictBool
 
 from lineageguard_api.domain import AnalyzeResult, AssessmentHistoryItem, PublicationPreview, PublishResult
 from lineageguard_api.errors import ExplicitConfirmationRequiredError, StalePublicationPreviewError
-from lineageguard_api.publication import NarrativeEdits, create_preview, execute_mutation_plan
+from lineageguard_api.publication import (
+    NarrativeEdits,
+    create_preview,
+    execute_mutation_plan,
+    refresh_document_search,
+)
 
 router = APIRouter(prefix="/api/assessments")
 
@@ -46,6 +51,13 @@ async def publish(assessment_id: str, payload: PublishRequest, request: Request)
     if payload.preview_digest != preview.digest:
         raise StalePublicationPreviewError("Publication preview is missing, stale, or does not match.")
     result = await execute_mutation_plan(preview.plan.model_copy(deep=True), request.app.state.publication_tools)
+    if (
+        not result.simulation
+        and result.results
+        and result.results[0].tool == "save_document"
+        and result.results[0].success
+    ):
+        await refresh_document_search(request.app.state.publication_tools)
     return result
 
 

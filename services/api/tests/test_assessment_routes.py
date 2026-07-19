@@ -116,6 +116,90 @@ async def test_publish_rejects_stale_preview_unknown_fields_and_missing_assessme
 
 
 @pytest.mark.asyncio
+async def test_publish_refreshes_hidden_mcp_history_before_the_history_route_queries_it() -> None:
+    class PublishingMcpTools:
+        simulation = False
+
+        def __init__(self) -> None:
+            self.history_advertised = False
+            self.refresh_calls = 0
+            self.calls: list[str] = []
+
+        def has_tool(self, name: str) -> bool:
+            return name == "search_documents" and self.history_advertised
+
+        async def refresh_tools(self) -> set[str]:
+            self.refresh_calls += 1
+            self.history_advertised = True
+            return {"search_documents"}
+
+        async def call(self, name: str, arguments: dict[str, object]) -> dict[str, object]:
+            self.calls.append(name)
+            if name == "save_document":
+                return {"success": True, "urn": "urn:li:document:published"}
+            if name == "add_structured_properties":
+                return {"success": False, "error": "property write denied"}
+            if name == "get_entities":
+                return {
+                    "entities": [
+                        {
+                            "urn": arguments["urns"][0],
+                            "schemaMetadata": {"name": "northstar.commerce.orders"},
+                            "relatedDocuments": {"documents": [{"urn": "urn:li:document:published"}]},
+                        }
+                    ]
+                }
+            if name == "search_documents":
+                return {
+                    "searchResults": [
+                        {
+                            "entity": {
+                                "urn": "urn:li:document:published",
+                                "info": {
+                                    "title": "Published assessment",
+                                    "lastModified": {"time": 1720000000000},
+                                },
+                            }
+                        }
+                    ]
+                }
+            raise AssertionError(name)
+
+    from lineageguard_api.mcp_gateway import McpDataHubGateway
+
+    app = create_app()
+    tools = PublishingMcpTools()
+    app.state.publication_tools = tools
+    app.state.gateway = McpDataHubGateway(tools)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        analyzed = await client.post(
+            "/api/assessments/analyze",
+            json={"sql": "ALTER TABLE commerce.orders RENAME COLUMN customer_id TO buyer_id;"},
+        )
+        assessment = analyzed.json()["assessment"]
+        preview = await client.post(f"/api/assessments/{assessment['id']}/publication-preview", json={})
+        published = await client.post(
+            f"/api/assessments/{assessment['id']}/publish",
+            json={"preview_digest": preview.json()["digest"], "confirmed": True},
+        )
+        history = await client.get("/api/assessments/history", params={"asset_urn": assessment["target_urn"]})
+
+    assert published.status_code == 200
+    assert published.json()["status"] == "partial"
+    assert tools.refresh_calls == 1
+    assert history.json() == [
+        {
+            "urn": "urn:li:document:published",
+            "title": "Published assessment",
+            "modified_at": "1720000000000",
+        }
+    ]
+    assert tools.calls[-2:] == ["get_entities", "search_documents"]
+
+
+@pytest.mark.asyncio
 async def test_analyze_route_stages_non_null_additions_and_never_labels_them_low_risk() -> None:
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=create_app()), base_url="http://test"
