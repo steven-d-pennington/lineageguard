@@ -87,6 +87,40 @@ async def _property_values_from_gms(
     }
 
 
+async def _write_acceptance_mutations(
+    tools: Any,
+    *,
+    acceptance_urn: str,
+    artifact_id: str,
+    assessment_date: str,
+) -> None:
+    document = await tools.call(
+        "save_document",
+        {
+            "document_type": "Analysis",
+            "title": f"LineageGuard MCP acceptance {artifact_id}",
+            "content": f"Controlled live acceptance artifact {artifact_id}; safe to retain.",
+            "related_assets": [acceptance_urn],
+        },
+    )
+    if document.get("success") is False:
+        raise AssertionError("save_document returned success:false")
+
+    properties = await tools.call(
+        "add_structured_properties",
+        {
+            "entity_urns": [acceptance_urn],
+            "property_values": {
+                "urn:li:structuredProperty:lineageguard.latestRisk": ["low"],
+                "urn:li:structuredProperty:lineageguard.assessmentDate": [assessment_date],
+                "urn:li:structuredProperty:lineageguard.assessmentId": [f"acceptance-{artifact_id}"],
+            },
+        },
+    )
+    if properties.get("success") is False:
+        raise AssertionError("add_structured_properties returned success:false")
+
+
 @pytest.mark.asyncio
 async def test_live_orders_graph_and_controlled_write(
     live_gateway: McpDataHubGateway, live_tools: McpToolClient
@@ -165,28 +199,12 @@ async def test_live_orders_graph_and_controlled_write(
     artifact_id = uuid.uuid4().hex
     assessment_date = date.today().isoformat()
     expected_title = f"LineageGuard MCP acceptance {artifact_id}"
-    document = await live_tools.call(
-        "save_document",
-        {
-            "document_type": "Analysis",
-            "title": expected_title,
-            "content": f"Controlled live acceptance artifact {artifact_id}; safe to retain.",
-            "related_assets": [acceptance[0].urn],
-        },
+    await _write_acceptance_mutations(
+        live_tools,
+        acceptance_urn=acceptance[0].urn,
+        artifact_id=artifact_id,
+        assessment_date=assessment_date,
     )
-    properties = await live_tools.call(
-        "add_structured_properties",
-        {
-            "entity_urns": [acceptance[0].urn],
-            "property_values": {
-                "urn:li:structuredProperty:lineageguard.latestRisk": ["low"],
-                "urn:li:structuredProperty:lineageguard.assessmentDate": [assessment_date],
-                "urn:li:structuredProperty:lineageguard.assessmentId": [f"acceptance-{artifact_id}"],
-            },
-        },
-    )
-    assert document.get("success") is not False
-    assert properties.get("success") is not False
     found = await live_tools.call("search_documents", {"query": expected_title})
     assert any(
         isinstance(item.get("entity"), dict)

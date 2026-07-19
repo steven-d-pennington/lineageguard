@@ -1,5 +1,9 @@
 from pathlib import Path
 
+import pytest
+
+from integration.test_datahub_live import _write_acceptance_mutations
+
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 SCRIPTS = REPOSITORY_ROOT / "scripts"
@@ -67,3 +71,26 @@ def test_live_gate_uses_parent_settings_and_core_16_document_shapes() -> None:
     assert 'os.getenv("LINEAGEGUARD_DATAHUB_GMS_TOKEN")' in live_test
     assert "entity(urn: $urn)" in live_test
     assert 'item["entity"].get("info", {}).get("title") == expected_title' in live_test
+
+
+@pytest.mark.asyncio
+async def test_live_gate_stops_before_properties_when_document_save_returns_false() -> None:
+    class FailingDocumentTools:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, object]]] = []
+
+        async def call(self, name: str, arguments: dict[str, object]) -> dict[str, object]:
+            self.calls.append((name, arguments))
+            return {"success": False, "error": "document write denied"}
+
+    tools = FailingDocumentTools()
+
+    with pytest.raises(AssertionError, match="save_document returned success:false"):
+        await _write_acceptance_mutations(
+            tools,
+            acceptance_urn="urn:li:dataset:acceptance",
+            artifact_id="controlled-artifact",
+            assessment_date="2026-07-19",
+        )
+
+    assert [name for name, _arguments in tools.calls] == ["save_document"]
